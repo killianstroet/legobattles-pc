@@ -49,6 +49,10 @@ cp -p "$W/port/runner/src/lb_overlay.cpp" "$TREE/runner/src/"
 # The menu's search index (tools/lb_menu_index.py), #included by lb_overlay.cpp.
 cp -p "$W/port/runner/src/lb_menu_index.inc" "$TREE/runner/src/"
 cp -p "$W/port/runner/src/lb_patches.cpp" "$TREE/runner/src/"
+# Co-op implementation includes used by lb_patches.cpp in this branch.
+for include in "$W/port/runner/src"/lb_coop_*.inc; do
+    cp -p "$include" "$TREE/runner/src/"
+done
 cp -p "$W/port/runner/src/lb_cardmasks.inc" "$TREE/runner/src/"   # docs/486: included by lb_patches.cpp
 cp -p "$W/port/runner/src/lb_net.cpp" "$TREE/runner/src/"
 cp -p "$W/port/runner/src/lb_balance.cpp" "$TREE/runner/src/"
@@ -148,7 +152,13 @@ echo "  copied cmake recompiler runner vendor tools; added lb_overlay.{h,cpp}"
 
 echo
 echo "== applying hooks =="
-python "$W/port/runner/apply_hooks.py" "$TREE/runner" "$IMGUI"
+if grep -q 'src/lb_patches.cpp' "$TREE/runner/CMakeLists.txt" && \
+   grep -q 'lb_overlay.h' "$TREE/runner/src/frontend.cpp"; then
+    # A prepared release runner already has the older port hooks applied.
+    python "$W/port/runner/apply_hooks.py" --texture-store-prepared "$TREE/runner" "$IMGUI"
+else
+    python "$W/port/runner/apply_hooks.py" "$TREE/runner" "$IMGUI"
+fi
 
 echo
 echo "== configuring =="

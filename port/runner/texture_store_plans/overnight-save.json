@@ -1,0 +1,96 @@
+[
+  {
+    "op": "end",
+    "tag": "end1"
+  },
+  {
+    "op": "observe",
+    "tag": "end1-before-ok"
+  },
+  {
+    "op": "score",
+    "tag": "score1"
+  },
+  {
+    "op": "observe",
+    "tag": "score1"
+  },
+  {
+    "op": "tap",
+    "x": 45,
+    "y": 172
+  },
+  {
+    "op": "wait",
+    "seconds": 3
+  },
+  {
+    "op": "tap",
+    "x": 128,
+    "y": 148
+  },
+  {
+    "op": "wait",
+    "seconds": 5
+  },
+  {
+    "op": "observe",
+    "tag": "first-saved"
+  },
+  {
+    "op": "save-backup",
+    "tag": "first-saved"
+  },
+  {
+    "op": "lobby"
+  },
+  {
+    "op": "observe",
+    "tag": "second-initial"
+  },
+  {
+    "op": "end",
+    "tag": "end2"
+  },
+  {
+    "op": "observe",
+    "tag": "end2-before-ok"
+  },
+  {
+    "op": "score",
+    "tag": "score2"
+  },
+  {
+    "op": "observe",
+    "tag": "score2"
+  },
+  {
+    "op": "tap",
+    "x": 45,
+    "y": 172
+  },
+  {
+    "op": "wait",
+    "seconds": 3
+  },
+  {
+    "op": "tap",
+    "x": 128,
+    "y": 148
+  },
+  {
+    "op": "wait",
+    "seconds": 5
+  },
+  {
+    "op": "observe",
+    "tag": "second-saved"
+  },
+  {
+    "op": "save-backup",
+    "tag": "second-saved"
+  },
+  {
+    "op": "finish"
+  }
+]

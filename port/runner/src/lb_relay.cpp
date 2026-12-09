@@ -119,7 +119,10 @@ bool wait_readable(socket_t s, int ms) {
 }
 
 // Resolve and connect within `ms`, leaving the socket blocking.
+extern "C" int lb_private_net_allowed(const char* host);   /* co-op fork: lb_overlay.cpp */
+extern "C" const char* lb_lobby_key_for(const char* host);  /* co-op fork: lb_overlay.cpp */
 socket_t connect_within(const std::string& host, int port, int ms) {
+    if (!lb_private_net_allowed(host.c_str())) return LB_INVALID;   // co-op fork: private build
     addrinfo hints{};
     hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_STREAM;
@@ -367,6 +370,8 @@ bool ws_open(Session& s, const std::string& path, int timeout_ms,
     req += "Sec-WebSocket-Key: " + base64(key, sizeof key) + "\r\n";
     req += "Sec-WebSocket-Version: 13\r\n";
     if (!s.token.empty()) req += "X-Token: " + s.token + "\r\n";
+    if (const char* k = lb_lobby_key_for(s.server.c_str()); *k)   // co-op fork: our lobby server's key
+        req += std::string("X-LB-Key: ") + k + "\r\n";
     req += "\r\n";
     if (!send_all(sock, req.data(), req.size())) {
         lb_closesock(sock);

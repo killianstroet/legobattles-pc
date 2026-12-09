@@ -1,0 +1,42 @@
+{
+	// The co-op fork's PRIVATE lobby server: the public port's Worker code
+	// (services/master-server-cloudflare/src, copied unchanged), deployed to
+	// your own Cloudflare account on its workers.dev address. No custom
+	// domain, no fallback server, no Discord: the Discord log, the level
+	// showcase and the unit posts only work with secrets/IDs that are not set
+	// here, and none are to be set.
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "lb-coop-lobby",
+	"main": "src/index.js",
+	"compatibility_date": "2026-09-01",
+	"workers_dev": true,
+	"durable_objects": {
+		"bindings": [
+			{ "name": "DIRECTORY", "class_name": "Directory" },
+			{ "name": "RELAY", "class_name": "RelayRoom" },
+			{ "name": "SCORES", "class_name": "Scores" },
+			{ "name": "LEVELS", "class_name": "Levels" }
+		]
+	},
+	"migrations": [
+		{ "tag": "v1", "new_sqlite_classes": ["Directory"] },
+		{ "tag": "relay-v1", "new_sqlite_classes": ["RelayRoom"] },
+		{ "tag": "scores-v1", "new_sqlite_classes": ["Scores"] },
+		{ "tag": "levels-v1", "new_sqlite_classes": ["Levels"] }
+	],
+	"vars": {
+		"MAX_PLAYERS": "8"
+	},
+	// Co-op fork (2026-12-08): the match logs players' games upload after an
+	// online match when "Send my match logs" is on (POST /match_log). Write-only
+	// over HTTP; read with the owner's own Cloudflare login (fetch_match_logs.py).
+	// Each log expires after 30 days.
+	"kv_namespaces": [
+		{ "binding": "MATCH_LOGS", "id": "REPLACE_WITH_YOUR_KV_NAMESPACE_ID" },
+		// Co-op fork (2026-12-08): the auto-updater's newest build: "manifest"
+		// (and "manifest-test" for tests) plus the zlib-compressed exe in parts
+		// of at most 20 MiB ("part-<build>-<i>"). Written with the owner's login
+		// (publish_update.sh), read by the games through /update/* (key-protected).
+		{ "binding": "UPDATES", "id": "REPLACE_WITH_YOUR_KV_NAMESPACE_ID" }
+	]
+}

@@ -28,13 +28,29 @@ std::wstring widen(const std::string& s) {
 
 // The reply's body, or false with `error` set. Timeouts are short: a lobby
 // list is small, and a hung server must not hold the panel.
+extern "C" int lb_private_net_allowed(const char* host);   /* co-op fork: lb_overlay.cpp */
+extern "C" const char* lb_lobby_key_for(const char* host);  /* co-op fork: lb_overlay.cpp */
+extern "C" int lb_private_net_mode(void);                  /* co-op fork: lb_overlay.cpp */
+// The private build (Sol, batch 16): no proxy, so the guarded host is the
+// real endpoint, and no automatic redirects, which would take a request to a
+// host the guard never saw.
+DWORD lb_https_access_type(void) {
+    return lb_private_net_mode() ? WINHTTP_ACCESS_TYPE_NO_PROXY : WINHTTP_ACCESS_TYPE_DEFAULT_PROXY;
+}
+void lb_https_private_session(HINTERNET session) {
+    if (!lb_private_net_mode()) return;
+    DWORD never = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+    WinHttpSetOption(session, WINHTTP_OPTION_REDIRECT_POLICY, &never, sizeof never);
+}
 bool lb_https_request(const std::string& host, int port, const std::string& method,
                       const std::string& path, const std::string& body,
                       std::string* reply, std::string* error) {
     reply->clear();
-    HINTERNET session = WinHttpOpen(L"LEGO Battles PC", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+    if (!lb_private_net_allowed(host.c_str())) { *error = "blocked (private build)"; return false; }
+    HINTERNET session = WinHttpOpen(L"LEGO Battles PC", lb_https_access_type(),
                                     WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!session) { *error = "HTTPS unavailable"; return false; }
+    lb_https_private_session(session);
     WinHttpSetTimeouts(session, 5000, 5000, 8000, 8000);
     HINTERNET conn = WinHttpConnect(session, widen(host).c_str(), (INTERNET_PORT)port, 0);
     HINTERNET req = conn ? WinHttpOpenRequest(conn, widen(method).c_str(),
@@ -45,9 +61,12 @@ bool lb_https_request(const std::string& host, int port, const std::string& meth
                          : nullptr;
     bool ok = false;
     if (req) {
-        const wchar_t* headers = body.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS
-                                              : L"Content-Type: application/json\r\n";
-        const DWORD hlen = body.empty() ? 0 : (DWORD)-1L;
+        // co-op fork: our lobby server's key rides along (lb_lobby_key_for).
+        std::string hs = body.empty() ? std::string() : std::string("Content-Type: application/json\r\n");
+        if (const char* k = lb_lobby_key_for(host.c_str()); *k) hs += std::string("X-LB-Key: ") + k + "\r\n";
+        const std::wstring whs = widen(hs);
+        const wchar_t* headers = hs.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : whs.c_str();
+        const DWORD hlen = hs.empty() ? 0 : (DWORD)-1L;
         if (WinHttpSendRequest(req, headers, hlen,
                                body.empty() ? WINHTTP_NO_REQUEST_DATA
                                             : (LPVOID)body.data(),
@@ -86,9 +105,11 @@ bool lb_https_request(const std::string& host, int port, const std::string& meth
 bool lb_https_download(const std::string& host, const std::string& path,
                        std::string* data, size_t max, std::string* error) {
     data->clear();
-    HINTERNET session = WinHttpOpen(L"LEGO Battles PC", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+    if (!lb_private_net_allowed(host.c_str())) { *error = "blocked (private build)"; return false; }
+    HINTERNET session = WinHttpOpen(L"LEGO Battles PC", lb_https_access_type(),
                                     WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!session) { *error = "HTTPS unavailable"; return false; }
+    lb_https_private_session(session);
     WinHttpSetTimeouts(session, 8000, 8000, 15000, 30000);
     HINTERNET conn = WinHttpConnect(session, widen(host).c_str(),
                                     INTERNET_DEFAULT_HTTPS_PORT, 0);
@@ -98,7 +119,11 @@ bool lb_https_download(const std::string& host, const std::string& path,
                                               WINHTTP_FLAG_SECURE)
                          : nullptr;
     bool ok = false;
-    if (req && WinHttpSendRequest(req, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+    // co-op fork: our lobby server's key, to it alone (the auto-updater's parts).
+    std::wstring dl_headers;
+    if (const char* k = lb_lobby_key_for(host.c_str()); *k) dl_headers = widen(std::string("X-LB-Key: ") + k + "\r\n");
+    if (req && WinHttpSendRequest(req, dl_headers.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : dl_headers.c_str(),
+                                  dl_headers.empty() ? 0 : (DWORD)-1L,
                                   WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
         WinHttpReceiveResponse(req, nullptr)) {
         DWORD status = 0, len = sizeof status;

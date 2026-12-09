@@ -229,6 +229,8 @@ Metatile expand_metatile(uint32_t split, uint32_t table_a, uint32_t table_b,
 // replica computes the same answers without either. Every pointer is
 // validated as main RAM, and any failure means no stamp: some of these globals
 // read 0 at the vblank hook (docs/367 8.6, docs/378). LB_STAMPS=0 turns it off.
+extern "C" int coop_four_wall_tile(unsigned f);   /* lb_coop_four.inc: -1 unless set up */
+extern "C" int coop_four_limited_observer(void);   /* lb_coop_four.inc: 2v2 beaten, partner alive */
 namespace lbstamp {
 
 bool on() {
@@ -332,6 +334,7 @@ bool gate_open(int x, int y) {
         return true;
     constexpr uint32_t kSession = 0x02156A24u;
     if (!bus_read_u8(kSession + 0x70u)) return false;
+    if (coop_four_limited_observer()) return false;   // 2v2: the team's vision (lb_coop_four.inc)
     const uint32_t mgr = bus_read_u32(0x0215540Cu);
     const uint32_t id = bus_read_u32(kSession + 0x64u);
     const uint8_t null_team = bus_read_u8(0x02155420u);
@@ -439,6 +442,11 @@ void stamp(int x, int y, uint16_t t[6], uint32_t table_a, int map_w,
             if (b == 0xFFu) continue;             // keep the terrain tile
             const uint16_t tb = bus_read_u16(0x02127DB4u + 2u * ((b & 1u) * team));
             t[i] = static_cast<uint16_t>(off + static_cast<uint16_t>(b + tb));
+            // co-op fork, four players: team 3's coloured wall tiles (lb_coop_four.inc).
+            if (team == 3u && (b & 1u)) {
+                const int p4 = coop_four_wall_tile(static_cast<unsigned>(b + off));
+                if (p4 >= 0) t[i] = static_cast<uint16_t>(p4);
+            }
         }
     }
     // The bridge-deck pass, FUN_0200D8A8: a finished bridge (+0x231), no
@@ -462,6 +470,34 @@ void stamp(int x, int y, uint16_t t[6], uint32_t table_a, int map_w,
 }
 
 }  // namespace lbstamp
+
+// co-op fork, four players (lb_coop_four.inc): the wall FUN_02034B44 stamps at
+// cell (x, y), as the replica reads it -- team, the six pattern bytes and the
+// state offset (selection from the entity's own +0x71, as the cartridge reads
+// it, then the health steps). 0 if no wall stands there.
+extern "C" int lb_widemap_wall_info(int x, int y, uint32_t* team, uint8_t pat[6],
+                                    uint16_t* off) {
+    const uint32_t map = bus_read_u32(0x02156CB0u);
+    if (!main_ram(map)) return 0;
+    const int map_w = bus_read_u8(map + 0x14u), map_h = bus_read_u8(map + 0x15u);
+    const uint32_t w = lbstamp::occupant(x, y, 0x13, map_w, map_h);
+    if (!w) return 0;
+    const uint32_t ent = ((x & 1) ? 0x02127DE0u : 0x02127E40u) +
+                         6u * lbstamp::wall_shape(w, map_w, map_h);
+    uint16_t o = bus_read_u8(w + 0x71u) ? 4u : 0u;
+    const uint32_t bp = bus_read_u32(w + 0x160u);
+    const uint32_t rec = main_ram(bp) ? bus_read_u32(bp + 8u) : 0u;
+    const uint16_t max_hp = main_ram(rec) ? bus_read_u16(rec + 0x62u) : 0u;
+    const int16_t pct = max_hp ? static_cast<int16_t>(
+                                     static_cast<int32_t>(bus_read_u16(w + 0x1A0u)) * 100 /
+                                     static_cast<int32_t>(max_hp))
+                               : 100;
+    o = static_cast<uint16_t>(o + (pct < 33 ? 0x20u : pct < 66 ? 0x18u : 0u));
+    for (uint32_t i = 0; i < 6u; ++i) pat[i] = bus_read_u8(ent + i);
+    *team = bus_read_u8(w + 0xE4u);
+    *off = o;
+    return 1;
+}
 
 Metatile metatile_tiles(uint32_t map, uint32_t split, uint32_t table_a,
                         uint32_t table_b, int mx, int my, int map_w,
@@ -761,6 +797,9 @@ bool g_ext3_valid = false;
 // The map-space record, one byte per MAP TILE, 1 = shrouded. Sized from the
 // metatile grid: 3 tiles across and 2 down per metatile.
 std::vector<uint8_t> g_seen;
+// Bumped whenever a g_seen cell changes (or the cache is rebuilt), so the band
+// fill's skip (fill_ext) sees a shroud change made while the camera is still.
+unsigned g_seen_gen = 0;
 // HAS THIS TILE EVER BEEN LOOKED AT?
 //
 // g_seen defaults every tile to "shrouded", which is the conservative
@@ -1711,6 +1750,7 @@ void scan_shroud(uint32_t dispcnt, uint32_t map, int map_w, int map_h,
     const int th = map_h * 2;
     if (g_seen_map != map || g_seen_w != tw || g_seen_h != th) {
         g_seen.assign(size_t(tw) * size_t(th), 1u);   // unseen == shrouded
+        ++g_seen_gen;
         g_obs.assign(size_t(tw) * size_t(th), 0u);    // nothing read yet
         g_seen_kind.assign(size_t(tw) * size_t(th), 0u);
         g_seen_w = tw;
@@ -2074,8 +2114,12 @@ void scan_shroud(uint32_t dispcnt, uint32_t map, int map_w, int map_h,
             // whatever it last had, and the next frame with an explained
             // camera writes it correctly.
             if (g_model_ok) {
-                g_seen[size_t(ar) * size_t(tw) + size_t(ac)] =
-                    shrouded ? 1u : 0u;
+                uint8_t& cell = g_seen[size_t(ar) * size_t(tw) + size_t(ac)];
+                const uint8_t now = shrouded ? 1u : 0u;
+                if (cell != now) {
+                    cell = now;
+                    ++g_seen_gen;
+                }
                 g_obs[size_t(ar) * size_t(tw) + size_t(ac)] = 1u;
                 if (!g_seen_kind.empty())
                     g_seen_kind[size_t(ar) * size_t(tw) + size_t(ac)] =
@@ -4685,6 +4729,7 @@ void audit_fog(uint32_t dispcnt) {
 // from. See the skip in lb_widemap_scan.
 uint32_t g_vis_sig = 0;
 uint32_t g_ext_fill_sig = 0xFFFFFFFFu;
+unsigned g_ext_fill_seen = ~0u;   // g_seen_gen at the last band fill
 int g_ext_fill_tx = INT32_MIN, g_ext_fill_ty = INT32_MIN;
 bool g_ext_fill_fog = false;
 
@@ -6034,16 +6079,37 @@ void fill_fog_for(int cam_tx, int cam_ty) {
     // and the frame can keep the tables it has. A camera that moves or
     // ground that gets explored rebuilds immediately, so nothing is
     // ever shown stale.
+    // THE SCAN'S OWN CACHE IS AN INPUT TOO.
+    // Every unrecorded cell answers from g_seen, which the guest's window keeps
+    // writing while the camera sits still -- Reveal Map, a unit exploring --
+    // and the skip did not look at it: the band kept its old cloud until the
+    // camera moved, over ground already revealed (and over the specials on
+    // it). g_seen_gen counts its changes.
+    // THE REVEAL MAP CHEAT (cheat flag 0 of the block at *0x02150A70, as
+    // BR-0098 reads it): the game draws no fog anywhere, but the band's
+    // unvisited cells default to shrouded, so the widened sides stayed under
+    // cloud until panned over. With it on, the band is
+    // clear; a change of the flag refills it.
+    const uint32_t cheat_blk = bus_read_u32(0x02150A70u);
+    const bool reveal_all = main_ram(cheat_blk) && bus_read_u8(cheat_blk) == 1u;
+    {
+        static bool last_reveal = false;
+        if (reveal_all != last_reveal) {
+            last_reveal = reveal_all;
+            ++g_seen_gen;
+        }
+    }
     if (g_ext2_valid && g_ext3_valid &&
         g_ext_fill_tx == cam_tx && g_ext_fill_ty == cam_ty &&
         g_ext_fill_sig == g_vis_sig && g_ext_fill_fog == fog_ok &&
-        bd == last_b) {
+        g_ext_fill_seen == g_seen_gen && bd == last_b) {
         audit_fog(g_dispcnt);
         return;
     }
     g_ext_fill_tx = cam_tx;
     g_ext_fill_ty = cam_ty;
     g_ext_fill_sig = g_vis_sig;
+    g_ext_fill_seen = g_seen_gen;
     g_ext_fill_fog = fog_ok;
     last_b = bd;
     for (int trow = bd.rlo; trow <= bd.rhi; ++trow) {
@@ -6327,6 +6393,7 @@ void fill_fog_for(int cam_tx, int cam_ty) {
             // see-through, varying for no apparent reason. A defect that only a
             // diagnostic nobody runs can see is a defect that gets argued
             // about instead of measured. This one rides on the assignment.
+            if (reveal_all) s = 0u;   // Reveal Map: nothing is fogged for the player
             if (s && !have_fog) ++g_bare_fill;
             g_ext2[trow - kExtRowLo][h - kExtLo] =
                 (s && have_fog) ? fog : kClearTile;

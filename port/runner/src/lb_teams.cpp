@@ -1191,9 +1191,11 @@ int g_cpal_recv[7] = {-1, -1, -1, -1, -1, -1, -1};
 // SG-0115 (docs/495): the host's 'O' page, the computer player (packed as
 // lb_setting_cpu_online_packed; 0 none); under g_rules_mu.
 int g_cpuo_recv = 0;
+int g_teams_recv = 0;   // co-op fork, four players: the host's 'T' page (pairing 0..3)
+extern "C" int coop_four_pairing_setting(void);   /* lb_coop_four.inc: this machine's (host) choice */
 // docs/489: a host's joiners' colours, from their LBK1 (by lobby slot); under g_rules_mu.
 struct CpalJoiner { bool on = false; unsigned rgb = 0; std::chrono::steady_clock::time_point at{}; };
-CpalJoiner g_cpal_join[3];
+CpalJoiner g_cpal_join[4];   // co-op fork: four players (slot 3 only arrives with four on)
 // docs/413: the host's mod maps as its rules list them (key, content hash,
 // name), and whether its rules carried the list at all (an older build's
 // do not).
@@ -2046,6 +2048,64 @@ extern "C" int lb_teams_build_icon_rgba(int bp, unsigned int out[576]) {
             const unsigned v = (px & 1u) ? (byte >> 4) : (byte & 15u);
             const size_t at = (size_t)sub * 16u + v;
             out[y * 24u + x] = v && at < g_icon_pal.size() ? g_icon_pal[at] : 0u;
+        }
+    return 1;
+}
+
+// co-op fork (the HUD's ability panel): a 24x24 picture of a battle-UI widget
+// art record of resource 2 (UI/Game/UIMgrData.bin record `rec`, frame 0: its
+// rect at +0x14 and palette bank +0x0F), cut from UI/AllInOne/UI_MainCastle.NCGR
+// (4bpp, tiled) with UI_MainCastle.NCLR, as RGBA (0 is transparent). The hero
+// list's buttons carry their spell's record at widget record +0x24 (the King's:
+// 0xFF, 0x103, 0x104, 0x107). 0 when it cannot be read.
+extern "C" int lb_teams_ui_art_rgba(int rec, unsigned int out[576]) {
+    static std::vector<uint32_t> pal;
+    static std::vector<uint8_t> sheet;
+    static unsigned wt = 0, ht = 0;
+    static bool failed = false;
+    if (!out || rec < 0) return 0;
+    std::lock_guard<std::mutex> lk(g_icon_mu);
+    if (!icon_rom_locked()) return 0;
+    if (sheet.empty() && !failed) {
+        std::vector<uint8_t> nclr, g;
+        failed = true;
+        if (nitro_file("UI/AllInOne/UI_MainCastle.NCLR", &nclr) && comp_unwrap(&nclr) &&
+            nitro_file("UI/AllInOne/UI_MainCastle.NCGR", &g) && comp_unwrap(&g)) {
+            const long pl = section(nclr, "TTLP"), c = section(g, "RAHC");
+            if (pl >= 0 && c >= 0) {
+                const uint8_t* pb = nclr.data() + pl;
+                const uint32_t pdsz = rd32(pb + 16), pdoff = rd32(pb + 20);
+                const uint8_t* cb = g.data() + c;
+                const uint32_t doff = rd32(cb + 28);
+                ht = rd16(cb + 8);
+                wt = rd16(cb + 10);
+                const size_t bytes = (size_t)wt * ht * 32u;
+                if ((size_t)pl + 8u + pdoff + pdsz <= nclr.size() && wt && ht &&
+                    (size_t)c + 8u + doff + bytes <= g.size()) {
+                    for (unsigned i = 0; i < pdsz / 2u; ++i) pal.push_back(rgb555_to_rgba(rd16(pb + 8 + pdoff + 2u * i)));
+                    sheet.assign(g.begin() + c + 8 + doff, g.begin() + c + 8 + doff + bytes);
+                    failed = false;
+                }
+            }
+        }
+    }
+    if (sheet.empty()) return 0;
+    const std::vector<uint8_t>& ui = g_icon_ui;
+    if ((unsigned)rec >= rd16(ui.data()) || 8u + ((unsigned)rec + 1u) * 0x1Cu > ui.size()) return 0;
+    const uint8_t* r = ui.data() + 8u + (unsigned)rec * 0x1Cu;
+    if (rd16(r + 0x18) != 2u) return 0;   // not resource 2 (UI_MainCastle)
+    const uint32_t frame = rd32(r);
+    if (frame == 0 || frame + 0x1Cu > ui.size()) return 0;
+    const unsigned sx = rd16(ui.data() + frame + 0x14u), sy = rd16(ui.data() + frame + 0x16u);
+    const unsigned bank = ui[frame + 0x0Fu];
+    if (sx + 24u > wt * 8u || sy + 24u > ht * 8u) return 0;
+    for (unsigned y = 0; y < 24u; ++y)
+        for (unsigned x = 0; x < 24u; ++x) {
+            const unsigned px = sx + x, py = sy + y;
+            const uint8_t byte = sheet[((py >> 3) * wt + (px >> 3)) * 32u + (py & 7u) * 4u + ((px & 7u) >> 1)];
+            const unsigned v = (px & 1u) ? (byte >> 4) : (byte & 15u);
+            const size_t at = (size_t)bank * 16u + v;
+            out[y * 24u + x] = v && at < pal.size() ? pal[at] : 0u;
         }
     return 1;
 }
@@ -3341,6 +3401,16 @@ extern "C" int lb_rules_outgoing(unsigned char* buf, int cap) {
                                             buf[n++] = (unsigned char)((cpu >> 1) & 7);
                                             buf[n++] = (unsigned char)((cpu >> 4) & 7);
                                             buf[n++] = (unsigned char)((cpu >> 7) & 3);
+                                            // co-op fork, four players: then the 'T' page:
+                                            // 'T', a version (1), the pairing (0 free for
+                                            // all, 1 = 1+2 vs 3+4, 2 = 1+3 vs 2+4, 3 = 1+4
+                                            // vs 2+3). Found by position, after 'O'; a host
+                                            // without it plays free for all.
+                                            if (n + 3 <= cap) {
+                                                buf[n++] = 'T';
+                                                buf[n++] = 1;
+                                                buf[n++] = (unsigned char)(coop_four_pairing_setting() & 3);
+                                            }
                                             static int said = -1;
                                             if (said != cpu) {
                                                 said = cpu;
@@ -3401,6 +3471,7 @@ extern "C" void lb_rules_on_leave(void) {
     g_pace_recv = 0;
     g_rules2_recv = 0u;   // docs/488
     g_cpuo_recv = 0;      // SG-0115
+    g_teams_recv = 0;     // co-op fork, four players
     g_cpal_recv_allowed = false;   // docs/489
     for (int& c : g_cpal_recv) c = -1;
     for (CpalJoiner& j : g_cpal_join) j = CpalJoiner{};
@@ -3506,6 +3577,14 @@ extern "C" int lb_rules_host_cpu_online(void) {
     return g_bans_recv_ok ? g_cpuo_recv : 0;
 }
 
+// co-op fork, four players: -1 when this machine decides (not joined), else the
+// host's pairing ('T' page; 0 for a host that sends none).
+extern "C" int lb_rules_host_teams(void) {
+    if (!net_joined(lb_net_guest_state())) return -1;
+    std::lock_guard<std::mutex> lk(g_rules_mu);
+    return g_bans_recv_ok ? g_teams_recv : 0;
+}
+
 // ---- docs/489: custom team colours online ----------------------------------
 //
 // A joiner tells the host its colour inside the CHAT datagram type (LBCH), as
@@ -3533,7 +3612,7 @@ extern "C" int lb_custompal_host_page(int out[7]) {
 // Hosting: 1 and the colour of the joiner in lobby slot `slot`, when its last
 // LBK1 (within 5 s) said its custom colour is on.
 extern "C" int lb_custompal_joiner_colour(int slot, unsigned* rgb) {
-    if (slot < 0 || slot >= 3 || !net_hosting(lb_net_guest_state())) return 0;
+    if (slot < 0 || slot >= 4 || !net_hosting(lb_net_guest_state())) return 0;   // co-op fork: 4
     std::lock_guard<std::mutex> lk(g_rules_mu);
     const CpalJoiner& j = g_cpal_join[slot];
     if (!j.on || std::chrono::steady_clock::now() - j.at > std::chrono::seconds(5)) return 0;
@@ -3553,7 +3632,7 @@ extern "C" int lb_custompal_outgoing(unsigned char* buf, int cap) {
     unsigned rgb = 0;
     const int on = lb_setting_custom_colour(&rgb);
     const unsigned slot = bus_read_u16(0x02158AE0u);
-    if (slot >= 3u) return 0;
+    if (slot >= 4u) return 0;   // co-op fork: player 4 sends theirs too
     std::memcpy(buf, "LBK1", 4);
     buf[4] = 1;
     buf[5] = (unsigned char)slot;
@@ -3578,7 +3657,7 @@ extern "C" void lb_custompal_incoming(const unsigned char* buf, int len, unsigne
     if (!buf || len < 10 || std::memcmp(buf, "LBK1", 4) != 0 || buf[4] != 1) return;
     if (!net_hosting(lb_net_guest_state())) return;
     const int slot = buf[5];
-    if (slot >= 3) return;
+    if (slot >= 4) return;   // co-op fork: player 4
     const bool on = (buf[6] & 1) != 0;
     const unsigned rgb = ((unsigned)buf[7] << 16) | ((unsigned)buf[8] << 8) | buf[9];
     std::lock_guard<std::mutex> lk(g_rules_mu);
@@ -3827,6 +3906,8 @@ extern "C" void lb_rules_incoming(const unsigned char* buf, int len,
                              (r2 & LB_RULE2_SMART_MOVE) ? "on" : "off",
                              (r2 & LB_RULE2_THUNDER_FIX) ? "on" : "off",
                              (r2 & LB_RULE2_FAST_PATH) ? "on" : "off");
+                std::fprintf(stderr, "[lb_teams] the host's steady Faster CPU clock: %s\n",   /* co-op fork */
+                             (r2 & LB_RULE2_STEADY_GOV) ? "on" : "off");
                 std::fflush(stderr);
             }
             g_rules2_recv = r2;
@@ -3878,6 +3959,18 @@ extern "C" void lb_rules_incoming(const unsigned char* buf, int len,
                 std::fflush(stderr);
             }
             g_cpuo_recv = cpu;
+            // co-op fork, four players: the 'T' page after a valid 'O' page.
+            const bool has_o = o_at >= 0 && o_at + 6 <= len && buf[o_at] == 'O' && buf[o_at + 1] == 1;
+            const int t_at = has_o ? o_at + 6 : -1;
+            int pairing = 0;
+            if (t_at >= 0 && t_at + 3 <= len && buf[t_at] == 'T' && buf[t_at + 1] == 1 && buf[t_at + 2] <= 3)
+                pairing = buf[t_at + 2];
+            if (pairing != g_teams_recv) {
+                std::fprintf(stderr, "[lb_coop_four] teams rule received from instance %u: pairing %d" "\n",
+                             sender, pairing);
+                std::fflush(stderr);
+            }
+            g_teams_recv = pairing;
         };
         if (u_at >= 0 && u_at + 11 <= len && buf[u_at] == 'U' && buf[u_at + 1] == 2) {
             // Version 2: one page of the set. The set is handed on only when

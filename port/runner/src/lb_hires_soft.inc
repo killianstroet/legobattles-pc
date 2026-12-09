@@ -203,6 +203,8 @@ bool SoftRenderer::lb_BuildPolys(GPU& gpu)
         lb_HiVert.resize(2048 * 10);
         lb_HiPolyPtr.resize(2048);
     }
+    // The partner was joined before rebuilding this frame (host image pins).
+    if (lb_texture_active) for (auto& p : lb_HiPoly) p.HostTexture = {};
     int nv = 0, np = 0;
     const int hw = RenderWidth, hh = RenderHeight;
     for (int i = 0; i < n && i < 2048; i++)

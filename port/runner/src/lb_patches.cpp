@@ -33,6 +33,7 @@
 #include "lb_field.h"
 #include "lb_fxvtables.h"
 #include "lb_shadow.h"
+#include "lb_texture_store.h"
 
 extern "C" {
 #include "runtime_arm.h"
@@ -44,6 +45,7 @@ extern "C" {
 #include <algorithm>    // std::clamp, docs/372
 #include <array>        // docs/392: the detail fill's class histogram
 #include <atomic>       // docs/383: a shortcut requested on the UI thread
+#include <chrono>       // co-op: the finish handshake's 250 ms resend (lb_coop_story.inc)
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -664,6 +666,7 @@ void image_xfer_override(void) {
             }
         }
     }
+    if (lb_texture_active) lb_texture_note_transfer(bus_read_u32(g_cpu.R[13] + 4u), g_cpu.R[3], bus_read_u32(g_cpu.R[13] + 8u));
     if (original) original();
 }
 
@@ -1225,7 +1228,7 @@ std::atomic<int> g_cast_pending{0};
 CastReq g_cast;
 
 // `move X Y SLOT [SLOT ...]` (docs/497, SG-0123): one MoveEntitiesCommand
-// (tag 0x17) for up to 16 pool slots to the tile X,Y, made the way the UI's
+// (tag 0x17) for up to 96 pool slots to the tile X,Y, made the way the UI's
 // move issuer FUN_020A8F28 makes it: FUN_02005884(player slot, an
 // ArrayEntityRef of handles, a tile position, the issuer's own mode word
 // 0x0214BAFC), then the submit. The array's copy (FUN_020EC6B4 ->
@@ -1235,9 +1238,31 @@ CastReq g_cast;
 constexpr uint32_t kMakeMoveCmd = 0x02005884u;    // arm
 constexpr uint32_t kMoveModeWord = 0x0214BAFCu;   // FUN_020A8F28's literal
 constexpr uint32_t kArrayEntityRefVtable = 0x0214F8ACu;
-struct MoveReq { int x = 0, y = 0, n = 0; int slot[16] = {}; };
+struct MoveReq { int x = 0, y = 0, n = 0; int slot[96] = {}; };
 std::atomic<int> g_move_pending{0};
 MoveReq g_move;
+// co-op fork (2026-12-09): one native AttackCommand (type 0x0F) for up to 8
+// pool slots against the tile X,Y, made the way the Attack tap's tile route
+// makes it (020A8EA6..8EE4): FUN_02005600(player slot, an ArrayEntityRef, a
+// TilePos), then the submit (Sol batch 45 Q1). The HUD's "Chop trees" uses
+// it (lb_coop_hud.inc); like `move`, it is a real lockstep order, issued only
+// for the local player's units.
+constexpr uint32_t kMakeAttackCmd = 0x02005600u;   // arm
+struct AttackReq { int x = 0, y = 0, n = 0; int slot[8] = {}; };
+std::atomic<int> g_attack_pending{0};
+AttackReq g_attack;
+// co-op fork (2026-12-09): one native RepairStructureCommand (type 0x1C) for
+// up to 8 pool slots on one building, made as the stylus job FUN_020A90C4
+// makes it (020A9164..9180): FUN_020059DC(player slot, an ArrayEntityRef, a
+// pointer to the BUILDING'S two-byte entity ref: slot, generation), then the
+// submit. Not a tile: the executor (02084BBC) copies the bytes from command
+// +0x2C/+0x2D into RepairStructureEntityCommand +0x1C, whose start check
+// (020728EC) resolves them with 0208727C (the ref resolver) and then wants a
+// building (category 7..19) below its blueprint health (+0x62). Here x is the
+// ref's low byte, y its high byte. The HUD's auto-repair uses it.
+constexpr uint32_t kMakeRepairCmd = 0x020059DCu;   // arm (BLX from 020A917C)
+AttackReq g_repair;
+std::atomic<int> g_repair_pending{0};
 
 static bool spawn_ram(uint32_t p) { return p >= 0x02000000u && p < 0x02400000u; }
 
@@ -1261,6 +1286,15 @@ static void spawn_say(const char* what) {
     if (!std::strcmp(g_spc.what, "cast"))
         std::fprintf(stderr, "[lb_cast_aid] spell %d by slot %d (kind %d, target %d / %d,%d): %s\n", g_cast.spell,
                      g_cast.caster, g_cast.kind, g_cast.target, g_cast.x, g_cast.y, what);
+    else if (!std::strcmp(g_spc.what, "repair")) {
+        static const bool verbose = std::getenv("LB_AIDLOG") != nullptr;   // per order: a test aid
+        if (verbose || std::strcmp(what, "submitted") != 0) std::fprintf(stderr, "[lb_repair] repair: %d unit(s) from slot %d on building %02X%02X: %s\n", g_repair.n,
+                     g_repair.n > 0 ? g_repair.slot[0] : -1, g_repair.y, g_repair.x, what);
+    } else if (!std::strcmp(g_spc.what, "attack")) {
+        static const bool verbose = std::getenv("LB_AIDLOG") != nullptr;   // per order: a test aid
+        if (verbose || std::strcmp(what, "submitted") != 0) std::fprintf(stderr, "[lb_chop] attack: %d unit(s) from slot %d at tile %d,%d: %s\n", g_attack.n,
+                     g_attack.n > 0 ? g_attack.slot[0] : -1, g_attack.x, g_attack.y, what);
+    }
     else if (!std::strcmp(g_spc.what, "move"))
         std::fprintf(stderr, "[lb_path] move aid: %d unit(s) from slot %d to %d,%d: %s\n", g_move.n,
                      g_move.n > 0 ? g_move.slot[0] : -1, g_move.x, g_move.y, what);
@@ -1289,7 +1323,7 @@ static void spawn_save_regs() {
     g_spc.r12 = g_cpu.R[12];
     g_spc.lr = g_cpu.R[14];
     g_spc.sp = g_cpu.R[13];
-    g_spc.sp_call = (g_spc.sp - 0x60u) & ~7u;
+    g_spc.sp_call = (g_spc.sp - 0x100u) & ~7u;   // 0x100: a move's up to 96 handles
 }
 
 static uint32_t spawn_live_entity(int slot) {    // pool slot -> live entity, or 0
@@ -1345,19 +1379,19 @@ static int cast_begin() {
 // A queued group move (docs/497): 1 = the chain started (return), 0 = nothing
 // to do. The scratch sits between sp_call and the caller's sp (0x60 bytes):
 // the array object at +0x00 (0x18), the tile position at +0x18 (8) and the
-// handles at +0x24 (2 each, at most 16, to +0x44). The factory copies the
+// handles at +0x24 (2 each, at most 96, to +0xE4; the scratch is 0x100). The factory copies the
 // handles into its own heap array, so nothing here outlives the construct.
 static int move_begin() {
     g_move_pending.store(0);
     g_spc.what = "move";
     const MoveReq& q = g_move;
-    if (q.n <= 0 || q.n > 16) { spawn_say("no units"); return 0; }
+    if (q.n <= 0 || q.n > 96) { spawn_say("no units"); return 0; }
     const uint32_t first = spawn_live_entity(q.slot[0]);
     if (!first) { spawn_say("no such unit"); return 0; }
     const uint32_t slot = spawn_player_slot(bus_read_u8(first + 0xE4u));
     if (slot == ~0u) { spawn_say("no such player"); return 0; }
     if (spawn_not_local(slot)) { spawn_say("not the local player's (online, only your own units)"); return 0; }
-    uint32_t live[16] = {};
+    uint32_t live[96] = {};
     int n = 0;
     for (int i = 0; i < q.n; ++i)
         if (const uint32_t e = spawn_live_entity(q.slot[i])) {
@@ -1390,6 +1424,91 @@ static int move_begin() {
     return 1;
 }
 
+// co-op fork: the attack aid, as move_begin but with the Attack factory (three
+// arguments: player slot, units, tile).
+static int attack_begin() {
+    g_attack_pending.store(0);
+    g_spc.what = "attack";
+    const AttackReq& q = g_attack;
+    if (q.n <= 0 || q.n > 8) { spawn_say("no units"); return 0; }
+    const uint32_t first = spawn_live_entity(q.slot[0]);
+    if (!first) { spawn_say("no such unit"); return 0; }
+    const uint32_t slot = spawn_player_slot(bus_read_u8(first + 0xE4u));
+    if (slot == ~0u) { spawn_say("no such player"); return 0; }
+    if (spawn_not_local(slot)) { spawn_say("not the local player's (online, only your own units)"); return 0; }
+    uint32_t live[8] = {};
+    int n = 0;
+    for (int i = 0; i < q.n; ++i)
+        if (const uint32_t e = spawn_live_entity(q.slot[i])) {
+            if (bus_read_u8(e + 0xE4u) != bus_read_u8(first + 0xE4u)) continue;
+            live[n++] = ((uint32_t)bus_read_u8(e + 0xDDu) << 8) | ((uint32_t)q.slot[i] & 0xFFu);
+        }
+    spawn_save_regs();
+    const uint32_t arr = g_spc.sp_call, pos = g_spc.sp_call + 0x18u, hs = g_spc.sp_call + 0x24u;
+    for (int i = 0; i < n; ++i) {
+        bus_write_u8(hs + 2u * (uint32_t)i, (uint8_t)(live[i] & 0xFFu));
+        bus_write_u8(hs + 2u * (uint32_t)i + 1u, (uint8_t)(live[i] >> 8));
+    }
+    bus_write_u32(arr + 0x00u, kArrayEntityRefVtable);
+    bus_write_u32(arr + 0x04u, hs);
+    bus_write_u32(arr + 0x08u, (uint32_t)n);
+    bus_write_u32(arr + 0x0Cu, (uint32_t)n * 2u);
+    bus_write_u32(arr + 0x10u, 0x10u);
+    bus_write_u32(arr + 0x14u, 0u);
+    bus_write_u32(pos, kTilePosVtable);
+    bus_write_u8(pos + 4u, (uint8_t)q.x);
+    bus_write_u8(pos + 5u, (uint8_t)q.y);
+    bus_write_u8(pos + 6u, 0u);
+    bus_write_u8(pos + 7u, 0u);
+    g_cpu.R[0] = slot;
+    g_cpu.R[1] = arr;
+    g_cpu.R[2] = pos;
+    g_spc.step = 2;
+    spawn_dispatch(kMakeAttackCmd);
+    return 1;
+}
+
+// co-op fork: the repair aid, as attack_begin with the Repair factory, whose
+// third argument points at the two tile bytes (not a TilePos object).
+static int repair_begin() {
+    g_repair_pending.store(0);
+    g_spc.what = "repair";
+    const AttackReq& q = g_repair;
+    if (q.n <= 0 || q.n > 8) { spawn_say("no units"); return 0; }
+    const uint32_t first = spawn_live_entity(q.slot[0]);
+    if (!first) { spawn_say("no such unit"); return 0; }
+    const uint32_t slot = spawn_player_slot(bus_read_u8(first + 0xE4u));
+    if (slot == ~0u) { spawn_say("no such player"); return 0; }
+    if (spawn_not_local(slot)) { spawn_say("not the local player's (online, only your own units)"); return 0; }
+    uint32_t live[8] = {};
+    int n = 0;
+    for (int i = 0; i < q.n; ++i)
+        if (const uint32_t e = spawn_live_entity(q.slot[i])) {
+            if (bus_read_u8(e + 0xE4u) != bus_read_u8(first + 0xE4u)) continue;
+            live[n++] = ((uint32_t)bus_read_u8(e + 0xDDu) << 8) | ((uint32_t)q.slot[i] & 0xFFu);
+        }
+    spawn_save_regs();
+    const uint32_t arr = g_spc.sp_call, pos = g_spc.sp_call + 0x18u, hs = g_spc.sp_call + 0x24u;
+    for (int i = 0; i < n; ++i) {
+        bus_write_u8(hs + 2u * (uint32_t)i, (uint8_t)(live[i] & 0xFFu));
+        bus_write_u8(hs + 2u * (uint32_t)i + 1u, (uint8_t)(live[i] >> 8));
+    }
+    bus_write_u32(arr + 0x00u, kArrayEntityRefVtable);
+    bus_write_u32(arr + 0x04u, hs);
+    bus_write_u32(arr + 0x08u, (uint32_t)n);
+    bus_write_u32(arr + 0x0Cu, (uint32_t)n * 2u);
+    bus_write_u32(arr + 0x10u, 0x10u);
+    bus_write_u32(arr + 0x14u, 0u);
+    bus_write_u8(pos + 0u, (uint8_t)q.x);
+    bus_write_u8(pos + 1u, (uint8_t)q.y);
+    g_cpu.R[0] = slot;
+    g_cpu.R[1] = arr;
+    g_cpu.R[2] = pos;
+    g_spc.step = 2;
+    spawn_dispatch(kMakeRepairCmd);
+    return 1;
+}
+
 // 1 = this entry was the chain's (handled; return), 0 = run the update as usual.
 static int spawn_step(void (*original)(void), bool other_busy) {
     if (g_spc.step) {
@@ -1407,6 +1526,8 @@ static int spawn_step(void (*original)(void), bool other_busy) {
     if (other_busy) return 0;
     if (g_cast_pending.load()) return cast_begin();
     if (g_move_pending.load()) return move_begin();
+    if (g_attack_pending.load()) return attack_begin();
+    if (g_repair_pending.load()) return repair_begin();
     if (!g_spawn_pending.load()) return 0;
     g_spawn_pending.store(0);
     g_spc.what = "spawn";
@@ -3615,6 +3736,7 @@ constexpr uint32_t kLoopT1Ret = 0x020F6908u;      // NitroMain: t1, after the ta
 // emulated quantities (the clock, the cartridge's VBlank counter) decide it,
 // so a replay and every peer compute the same clock. Applied at the next
 // VBlank (lb_patches_on_vblank).
+extern "C" int lb_rules2_live(void);   // below (docs/488); co-op fork: the steady clock
 static unsigned g_gov_q8 = 256u;
 static uint32_t g_gov_vbc0 = 0u;
 static bool g_gov_have0 = false;
@@ -3633,11 +3755,26 @@ static void lb_governor_pass(void) {
     // needed; down slowly, one step a pass, so the next heavy pass still
     // finds it. Measured with a smoothed controller instead: the clock sat
     // at ~1.1x while 12% of passes ran past two VBlanks.
-    static const uint64_t target_pct = [] {
+    //
+    // CO-OP FORK (2026-12-08): THE STEADY CLOCK. At 95% the governor held the
+    // DS's clock while a pass's task list took 1.0-1.9 frames, yet such a pass
+    // misses its slot whenever the pass before it took NitroMain's second
+    // VBlank wait (its tasks ended inside their first frame): t1 to t1 is then
+    // three VBlanks, a 20 Hz step. Measured on one replayed Free Play match
+    // (The Pond, one computer, scripts/bench_freeplay.sh): passes longer than
+    // 2 VBlanks per 30 s in the battle, 95, 105 at 95%; 34, 39 at 50%; 8, 10
+    // at 40%, the clock rising to ~1.7x; host work per frame unchanged
+    // (~6.8 ms). So with the rule LB_RULE2_STEADY_GOV (on with Faster CPU; the
+    // host's online, a replay's kind 30, an older host's none = 95) the target
+    // is 40% of two frames. Every peer reads the same rule, so the clock stays
+    // common. LB_GOVTARGET still overrides it (experiments).
+    static const int env_pct = [] {
         const char* v = std::getenv("LB_GOVTARGET");   // experiments (percent of two frames)
-        const int n = v ? std::atoi(v) : 95;   // 95: a pass's work spread over both frames (steadier pacing than 70)
-        return (uint64_t)(n < 40 ? 40 : (n > 99 ? 99 : n));
+        return v ? std::atoi(v) : -1;
     }();
+    const int want_pct = env_pct >= 0 ? env_pct
+                                      : ((lb_rules2_live() & LB_RULE2_STEADY_GOV) ? 40 : 95);
+    const uint64_t target_pct = (uint64_t)(want_pct < 40 ? 40 : (want_pct > 99 ? 99 : want_pct));
     const uint64_t target = 2ull * kF * target_pct / 100ull;
     uint64_t nq = (uint64_t)g_gov_q8 * target / e;
     // Up to 4x the DS's clock. (A faster clock exposed the runtime's
@@ -3655,6 +3792,7 @@ static void lb_governor_pass(void) {
     else if (g_gov_q8 < 256u) ++g_gov_q8;
 }
 
+extern "C" int coop_story_timer_ms(uint32_t lr, uint64_t* out);   /* co-op: lb_coop_story.inc */
 #ifndef LB_PACEK_DEFAULT
 #define LB_PACEK_DEFAULT 68    /* BR-0089: measured: k 65 gave 0.51-0.56 passes per VBlank over a 3-army match's first 40 s, k 72 0.53-0.59, the raw clock 0.64-0.67; melonDS ~0.53 */
 #endif
@@ -3717,6 +3855,17 @@ void get_ms_override(void) {
         g_cpu.R[1] = (uint32_t)(t >> 32);
         lb_override_return();
         return;
+    }
+    // Co-op story: the mission timers' six reads get a clock made of
+    // simulation ticks, the same on both machines (lb_coop_story.inc).
+    {
+        uint64_t t = 0;
+        if (coop_story_timer_ms(lr, &t)) {
+            g_cpu.R[0] = (uint32_t)t;
+            g_cpu.R[1] = (uint32_t)(t >> 32);
+            lb_override_return();
+            return;
+        }
     }
     void (*original)(void) = lb_dispatch_original(0, kGetMs);
     if (original) original();
@@ -4478,8 +4627,37 @@ struct QuickItem {
     // callback reads as "refuse") by the view update that runs WITH the list
     // open; the item was clicked before that update ever ran.
     int settle = 0;
+    // co-op fork (ROADMAP §12): a blue command wanted by its widget id (614..623,
+    // Sol batch 41 Q2) rather than by its place in the list; req is its request.
+    int want_id = 0;
+    int req = 0;
+    uint32_t sel = 0;          // lb_selection_sig() when it was asked for
+    int want_bp = -1;          // co-op fork: a build-list item by its blueprint id
 };
 QuickItem g_qitem;
+// co-op fork: 20000 + a blue command's widget id (619 Attack, 617 Retire, 621
+// Unload All, ...): the blue list is opened with its brick (605) if it is shut,
+// and that command's own button is pressed, as a tap would. Past the minimap's
+// requests (1000 .. 1000 + 96*96).
+constexpr int kQuickCmd = 20000;
+bool quick_is_cmd(int a) { return a >= kQuickCmd + 614 && a <= kQuickCmd + 623; }
+// co-op fork: 20700 sail to the nearest shore, then unload (lb_coop_hud.inc);
+// 30000 + y*96 + x the main window's minimap (no info-pane check: its canvas is
+// kept current while the pane covers it, Sol batch 42 Q3).
+constexpr int kQuickShore = 20700;
+// co-op fork: 20701 chop the trees around the selected units (on/off; lb_coop_hud.inc).
+constexpr int kQuickChop = 20701;
+constexpr int kQuickMinimapPC = 30000;
+bool quick_is_pcmap(int a) { return a >= kQuickMinimapPC && a < kQuickMinimapPC + 96 * 96; }
+// co-op fork: 40000 + a blueprint id: that building from the builder's build
+// list (the red brick 606's list 3; its entries carry [[e+4]+8] = the
+// blueprint, whose u16 +4 is the id), whatever its place in the list.
+constexpr int kQuickBuild = 40000;
+bool quick_is_build(int a) { return a >= kQuickBuild && a < kQuickBuild + 182; }
+// co-op fork: 50000 + a widget id: that button of the second brick's list when
+// it is not the build list (the hero's abilities, list 2; list 1), pressed by id.
+constexpr int kQuickList2 = 50000;
+bool quick_is_list2(int a) { return a >= kQuickList2 + 600 && a < kQuickList2 + 800; }
 
 int quick_list_of(int brick_id) {
     return brick_id == 606 ? 3 : brick_id == 608 ? 2 : brick_id == 607 ? 1 : -1;
@@ -4516,6 +4694,29 @@ bool quick_list_open(uint32_t screen, int g) {
 }
 
 // Item n (1-based) of list g as the layout shows it; 0 if there is none.
+// co-op fork: list 3's (and its second row's) item whose payload is blueprint
+// `bp`, if it is shown; 0 otherwise.
+uint32_t quick_build_item(uint32_t screen, int bp) {
+    for (const uint32_t off : {0x15Cu, 0x18Cu}) {
+        const uint32_t arr = bus_read_u32(screen + off);
+        if (!guest_ptr(arr)) continue;
+        for (unsigned i = 0; i < 20u; ++i) {
+            const uint32_t e = bus_read_u32(arr + 4u * i);
+            if (!guest_ptr(e)) continue;
+            const uint32_t w = bus_read_u32(e), pay = bus_read_u32(e + 4u);
+            if (!guest_ptr(w) || !guest_ptr(pay)) continue;
+            const uint32_t rec = bus_read_u32(pay + 8u);
+            if (!guest_ptr(rec) || bus_read_u16(rec + 4u) != (uint32_t)bp) continue;
+            const uint32_t wr = bus_read_u32(w + 4u);
+            if (!guest_ptr(wr) || (bus_read_u8(wr) & 2u)) continue;
+            const uint32_t grp = bus_read_u32(wr + 0x14u);
+            if (guest_ptr(grp) && bus_read_u8(grp + 1u)) continue;
+            return w;
+        }
+    }
+    return 0;
+}
+
 uint32_t quick_list_item(uint32_t screen, int g, int n) {
     static const struct { uint32_t items; unsigned count; bool payload; }
         kList[5] = {{0xCCu, 9u, false}, {0xFCu, 20u, false},
@@ -4546,12 +4747,36 @@ uint32_t quick_list_item(uint32_t screen, int g, int n) {
 }  // namespace
 
 // The frontend's request (UI thread). A demo being replayed owns the input.
+// co-op fork (Sol batch 42 Q1): a signature of the current selection (its
+// handles, in order) and the live simulation holder, so a shortcut acts only on
+// the selection it was pressed for. 0: nothing selected or unreadable.
+extern "C" int coop_shore_start(void);    /* lb_coop_hud.inc */
+extern "C" int coop_shore_tick(void);     /* lb_coop_hud.inc */
+extern "C" void coop_chop_tick(void);     /* lb_coop_hud.inc */
+extern "C" void coop_chop_toggle(void);   /* lb_coop_hud.inc */
+extern "C" void coop_repair_tick(void);   /* lb_coop_hud.inc */
+extern "C" void coop_hud_note_offers(uint32_t view); /* lb_coop_hud.inc */
+extern "C" uint32_t lb_selection_sig(void) {
+    const uint32_t holder = bus_read_u32(0x021553D8u);
+    const uint32_t h = bus_read_u32(0x02158024u + 4u), n = bus_read_u32(0x02158024u + 8u);
+    if (n == 0u || n > 256u || h < 0x02000000u || h >= 0x02400000u) return 0u;
+    if (holder < 0x02000000u || holder >= 0x02400000u) return 0u;
+    uint32_t x = 2166136261u;
+    auto mix = [&](uint32_t v) { x = (x ^ v) * 16777619u; };
+    mix(holder);
+    mix(n);
+    for (uint32_t i = 0; i < n; ++i) mix(bus_read_u16(h + 2u * i));
+    return x ? x : 1u;
+}
+
 extern "C" void lb_quick_request(int action) {
     const bool ok = (action >= 0 && action <= 2) || quick_is_item(action) ||
                     (action >= kQuickCancel && action < kQuickCancel + 3) ||
                     (action >= kQuickInfo &&
                      action <= kQuickInfo + kInfoLastId - kInfoFirstId) ||
-                    (action >= kQuickMinimap && action < kQuickMinimap + 96 * 96);
+                    (action >= kQuickMinimap && action < kQuickMinimap + 96 * 96) ||
+                    quick_is_cmd(action) || action == kQuickShore || action == kQuickChop || quick_is_pcmap(action) ||
+                    quick_is_build(action) || quick_is_list2(action);
     if (!ok || lb_demo_playing()) return;
     g_quick_req.store(action);
 }
@@ -4586,7 +4811,9 @@ extern "C" void lb_quick_replay(int action) {
         (action >= kQuickCancel && action < kQuickCancel + 3) ||
         (action >= kQuickInfo &&
          action <= kQuickInfo + kInfoLastId - kInfoFirstId) ||
-        (action >= kQuickMinimap && action < kQuickMinimap + 96 * 96))
+        (action >= kQuickMinimap && action < kQuickMinimap + 96 * 96) ||
+        quick_is_cmd(action) || action == kQuickShore || action == kQuickChop || quick_is_pcmap(action) ||
+        quick_is_build(action) || quick_is_list2(action))
         g_quick_req.store(action);
 }
 extern "C" int lb_setting_quick_blue(void);   /* lb_overlay.cpp */
@@ -4723,8 +4950,14 @@ bool quick_item_step(uint32_t screen) {
     uint32_t w = 0;
     if (!why && !quick_list_open(screen, q.group)) why = "its list closed";
     if (!why) {
-        w = quick_list_item(screen, q.group, q.n);
+        w = q.want_bp >= 0 ? quick_build_item(screen, q.want_bp)
+            : q.want_id ? quick_find_widget(bus_read_u32(screen + 0x1Cu), q.want_id)
+                        : quick_list_item(screen, q.group, q.n);
         why = w ? quick_widget_ok(w) : "not in the list";
+        if ((q.want_id || q.want_bp >= 0) && lb_selection_sig() != q.sel) {
+            why = "the selection changed";
+            q.updates = 0;   // never retried for another selection
+        }
         if (why && --q.updates > 0) return false;   // it may show next update
     }
     const int id = w ? (int)bus_read_u16(bus_read_u32(w + 4u) + 2u) : 0;
@@ -4734,8 +4967,10 @@ bool quick_item_step(uint32_t screen) {
                      q.n, q.group, why ? "declined, " : "clicked",
                      why ? why : "", id,
                      w ? (unsigned)bus_read_u8(bus_read_u32(w + 4u)) : 0u);
-    const int action = quick_item_action(q.n);
+    const int action = (q.want_id || q.want_bp >= 0) ? q.req : quick_item_action(q.n);
     q.n = 0;
+    q.want_id = 0;
+    q.want_bp = -1;
     if (why) return false;
     quick_enter(w, id, screen, action);
     return true;
@@ -4922,9 +5157,11 @@ void screen_swap_override(void) {
 }
 
 extern "C" int ai_opp_kill_step(void (*original)(void));   // docs/414 test aid
+extern "C" int coop_finish_step(void (*original)(void));   /* co-op: lb_coop_story.inc */
 void view_update_override(void) {
     void (*original)(void) = lb_dispatch_original(0, kViewUpdate);
     if (ai_opp_kill_step(original)) return;
+    if (coop_finish_step(original)) return;   /* co-op: finish a won story (lb_coop_story.inc) */
     // docs/469 test aid: a queued `spawn`, three calls returning into here.
     if (spawn_step(original, g_qc.active)) return;
     if (g_mm_log > 0 && --g_mm_log == 0 && quick_log()) {
@@ -4982,7 +5219,141 @@ void view_update_override(void) {
             quick_list_open(vs, 0))
             want = want - kQuickItem + kQuickBlueItem;
         quick_top_refresh(vs);   // what a click on the top screen can reach
-        if (want >= kQuickMinimap) {
+        // co-op fork (Sol batch 42 Q1): a newer request replaces a waiting one.
+        if (want >= 0 && g_qitem.n) {
+            g_qitem.n = 0;
+            g_qitem.want_id = 0;
+            g_qitem.want_bp = -1;
+        }
+        // co-op fork: the HUD's command strip learns what the blue list offers,
+        // and a ship sent to the shore unloads when it gets there.
+        if (!quick_screen_gate(vs)) coop_hud_note_offers(vs);
+        if (coop_shore_tick() && want < 0) want = kQuickCmd + 621;
+        coop_chop_tick();
+        coop_repair_tick();
+        if (want == kQuickChop) {
+            lb_demo_note_quick(want);
+            coop_chop_toggle();
+            want = -1;
+        }
+        if (want == kQuickShore) {
+            lb_demo_note_quick(want);
+            const int r = coop_shore_start();
+            want = r == 1 ? kQuickCmd + 621 : -1;
+        }
+        if (quick_is_list2(want)) {
+            // co-op fork: a hero ability (or other second-list button) by its widget id.
+            const int id = want - kQuickList2;
+            uint32_t bw = 0;
+            int bid = 0;
+            const char* why = quick_gate(vs, 2, &bw, &bid);
+            const int g = why ? -1 : quick_list_of(bid);
+            if (!why && (g != 1 && g != 2)) why = "no such list for this selection";
+            const uint32_t sel = why ? 0u : lb_selection_sig();
+            if (!why && !sel) why = "nothing selected";
+            const bool open = !why && quick_list_open(vs, g);
+            if (quick_log() || why)
+                std::fprintf(stderr, "[lb_quick] list button %d: %s%s\n", id,
+                             why ? "declined, " : (open ? "pressing" : "opening its list"), why ? why : "");
+            if (!why) {
+                lb_demo_note_quick(want);
+                g_qitem.n = 99;
+                g_qitem.want_id = id;
+                g_qitem.want_bp = -1;
+                g_qitem.req = want;
+                g_qitem.sel = sel;
+                g_qitem.group = g;
+                g_qitem.screen = vs;
+                g_qitem.updates = 6;
+                g_qitem.settle = 0;
+                quick_save();
+                if (open) {
+                    if (quick_item_step(vs)) return;
+                } else {
+                    quick_enter(bw, bid, vs, 2);
+                    return;
+                }
+            }
+        } else if (quick_is_build(want)) {
+            // co-op fork: a building by its blueprint, from the HUD's build panel.
+            const int bp = want - kQuickBuild;
+            uint32_t bw = 0;
+            int bid = 0;
+            const char* why = quick_gate(vs, 2, &bw, &bid);
+            if (!why && quick_list_of(bid) != 3) why = "no build list (not a builder)";
+            const uint32_t sel = why ? 0u : lb_selection_sig();
+            if (!why && !sel) why = "nothing selected";
+            const bool open = !why && quick_list_open(vs, 3);
+            if (quick_log() || why)
+                std::fprintf(stderr, "[lb_quick] build %d: %s%s\n", bp,
+                             why ? "declined, " : (open ? "pressing" : "opening the build list"),
+                             why ? why : "");
+            if (!why) {
+                lb_demo_note_quick(want);
+                g_qitem.n = 99;
+                g_qitem.want_id = 0;
+                g_qitem.want_bp = bp;
+                g_qitem.req = want;
+                g_qitem.sel = sel;
+                g_qitem.group = 3;
+                g_qitem.screen = vs;
+                g_qitem.updates = 6;
+                g_qitem.settle = 0;
+                quick_save();
+                if (open) {
+                    if (quick_item_step(vs)) return;
+                } else {
+                    quick_enter(bw, bid, vs, 2);
+                    return;
+                }
+            }
+        } else if (quick_is_pcmap(want)) {
+            const int lx = (want - kQuickMinimapPC) % 96;
+            const int ly = (want - kQuickMinimapPC) / 96;
+            const char* why = quick_screen_gate(vs);
+            if (quick_log())
+                std::fprintf(stderr, "[lb_quick] main-window minimap at %d,%d: %s%s\n",
+                             lx, ly, why ? "declined, " : "clicked", why ? why : "");
+            if (!why) {
+                lb_demo_note_quick(want);
+                g_qitem.n = 0;
+                quick_save();
+                quick_enter_minimap(vs, 136 + lx, 40 + ly, want);
+                return;
+            }
+        } else if (quick_is_cmd(want)) {
+            // co-op fork: a blue command by its widget id.
+            const int id = want - kQuickCmd;
+            const char* why = quick_screen_gate(vs);
+            uint32_t bw = 0;
+            int bid = 0;
+            const uint32_t sel = why ? 0u : lb_selection_sig();
+            if (!why && !sel) why = "nothing selected";
+            const bool open = !why && quick_list_open(vs, 0);
+            if (!why && !open) why = quick_gate(vs, 1, &bw, &bid);
+            if (quick_log() || why)
+                std::fprintf(stderr, "[lb_quick] command %d: %s%s\n", id,
+                             why ? "declined, " : (open ? "pressing" : "opening the blue list"),
+                             why ? why : "");
+            if (!why) {
+                lb_demo_note_quick(want);
+                g_qitem.n = 99;
+                g_qitem.want_id = id;
+                g_qitem.req = want;
+                g_qitem.sel = sel;
+                g_qitem.group = 0;
+                g_qitem.screen = vs;
+                g_qitem.updates = 6;
+                g_qitem.settle = 0;
+                quick_save();
+                if (open) {
+                    if (quick_item_step(vs)) return;
+                } else {
+                    quick_enter(bw, bid, vs, 1);
+                    return;
+                }
+            }
+        } else if (want >= kQuickMinimap) {
             // The minimap's own tap handler, at the point clicked.
             const int lx = (want - kQuickMinimap) % 96;
             const int ly = (want - kQuickMinimap) / 96;
@@ -5044,6 +5415,7 @@ void view_update_override(void) {
             } else {
                 lb_demo_note_quick(want);
                 g_qitem.n = n;
+                g_qitem.want_id = 0;
                 g_qitem.group = 0;
                 g_qitem.screen = vs;
                 g_qitem.updates = 6;
@@ -5066,6 +5438,7 @@ void view_update_override(void) {
             } else {
                 lb_demo_note_quick(want);
                 g_qitem.n = quick_item_n(want);
+                g_qitem.want_id = 0;
                 g_qitem.group = g;
                 g_qitem.screen = screen;
                 g_qitem.updates = 6;
@@ -5097,6 +5470,7 @@ void view_update_override(void) {
             if (!why) {
                 lb_demo_note_quick(want);
                 g_qitem.n = 0;   // a brick or Deselect overrides a waiting item
+                g_qitem.want_id = 0;
                 quick_save();
                 quick_enter(w, id, screen, want);
                 return;
@@ -5884,6 +6258,37 @@ static void gather_check_finish(void) {
 // the cartridge's loop for an A/B.
 constexpr uint32_t kCardRead = 0x02117610u, kCardState = 0x021683E0u;
 extern "C" int nds_card_drain_block(uint32_t dst, uint32_t max_bytes);   // io.cpp
+
+// co-op fork (2026-12-09): CUTSCENES. The game plays its Movies/*.mods on the
+// TOP screen; the bottom one shows only the MovieScreen's four controls
+// (UI/FE/MovieScreen.bin, screen id 0x29: rewind x72, pause x102, play x132,
+// skip x162 -- 24x24 at y 80, widget ids 141, 138, 139, 140). With the top
+// screen hidden in Enhanced, the overlay shows the video full-window instead
+// (lb_overlay.cpp, draw_cutscene). A movie is playing when the screen registry's
+// slot 0x29 (0x02157E3C + 4*id) holds a MovieScreen (vtable 0x0214D0A4: its word -4 is the type info 0x0214D070, whose name
+// pointer 0x0214D074 is N7Battles4User11MovieScreenE) AND the cartridge read state's source
+// (kCardState +0x1C, docs/484) lies in a Movies/ file (lb_mods.cpp). Skip taps
+// the game's own skip button, as a finger would.
+extern "C" int lb_movie_rom_at(uint32_t addr);   // lb_mods.cpp
+constexpr uint32_t kMovieScreenSlot = 0x02157EE0u, kMovieScreenVt = 0x0214D0A4u;
+std::atomic<int> g_movie_skip_left{0};
+extern "C" int lb_movie_playing(void) {
+    const uint32_t scr = bus_read_u32(kMovieScreenSlot);
+    if (!guest_ptr(scr) || bus_read_u32(scr) != kMovieScreenVt) return 0;
+    return lb_movie_rom_at(bus_read_u32(0x021683E0u + 0x1Cu));
+}
+extern "C" void lb_movie_skip(void) {
+    if (!lb_movie_playing()) return;
+    g_movie_skip_left.store(6);
+    std::fprintf(stderr, "[lb_movie] skip: the game's skip button (174,92)\n");
+    std::fflush(stderr);
+}
+static void movie_skip_tick() {   // each frame, on the emulation side
+    const int n = g_movie_skip_left.load();
+    if (n <= 0) return;
+    g_movie_skip_left.store(n - 1);
+    nds_set_touch(174u, 92u, n - 1 > 0);
+}
 // g_lb_batch and g_lb_pending: declared by the runtime header.
 void card_read_override(void) {
     static const bool off = std::getenv("LB_NO_CARDNATIVE") != nullptr;
@@ -6377,15 +6782,18 @@ void unit_draw_test_override(void) {
     if (st == 1) return;
     if (st == 2) {
         const uint32_t e = w.a;
-        static uint32_t n_test = 0, n_pass = 0, n_fog = 0, last_vb = 0;
+        static uint32_t n_test = 0, n_pass = 0, n_fog = 0, n_hid = 0, last_vb = 0;
         ++n_test;
         {
             const uint32_t vb = bus_read_u32(kVBlankCounter);
             if (vb - last_vb >= 3600u) {
+                // co-op fork (2026-12-09): "drawn" counted the cartridge's
+                // yes before the setting hid it; now the hidden ones apart.
                 if (last_vb)
-                    std::fprintf(stderr, "[lb_fogleak] last minute: %u draw tests of other armies' specials, %u drawn, "
-                                 "%u of them while their cell was fogged\n", n_test, n_pass, n_fog);
-                n_test = n_pass = n_fog = 0;
+                    std::fprintf(stderr, "[lb_fogleak] last minute: %u draw tests of other armies' specials; the game "
+                                 "would draw %u, %u of them in fog, of which %u hidden (Hide Enemy Specials in Fog)\n",
+                                 n_test, n_pass, n_fog, n_hid);
+                n_test = n_pass = n_fog = n_hid = 0;
                 last_vb = vb;
             }
         }
@@ -6402,7 +6810,11 @@ void unit_draw_test_override(void) {
                 // but the visible grid is not updated, so every special was hidden.
                 const uint32_t cheats = bus_read_u32(0x02150A70u);
                 const bool revealed = guest_ptr(cheats) && bus_read_u8(cheats) == 1u;
-                if (lb_setting_hide_fogged_specials() && !revealed) g_cpu.R[0] = 0u;
+                const bool hidden = lb_setting_hide_fogged_specials() && !revealed;
+                if (hidden) {
+                    g_cpu.R[0] = 0u;
+                    ++n_hid;
+                }
                 static uint32_t said[32];
                 static uint32_t said_vb[32];
                 const uint32_t vb = bus_read_u32(kVBlankCounter);
@@ -6419,10 +6831,12 @@ void unit_draw_test_override(void) {
                     said_vb[slot] = vb;
                     const uint32_t bp = unit_blueprint(e);
                     std::fprintf(stderr,
-                                 "[lb_fogleak] army %u blueprint %u (category %u) at cell (%d,%d) is drawn while "
-                                 "its cell is fogged; model box x %d..%d y %d..%d z %d..%d (BR-0063)\n",
+                                 "[lb_fogleak] army %u blueprint %u (category %u) at cell (%d,%d) in fog: %s; "
+                                 "model box x %d..%d y %d..%d z %d..%d (BR-0063)\n",
                                  (unsigned)bus_read_u8(e + 0xE4u), bp ? (unsigned)bus_read_u16(bp + 4u) : 0u,
                                  (unsigned)entity_category(e), cx, cy,
+                                 hidden ? "hidden (Hide Enemy Specials in Fog)"
+                                        : revealed ? "drawn (Reveal Map is on)" : "drawn (the setting is off)",
                                  (int)bus_read_u32(e + 0xBCu) >> 12, (int)bus_read_u32(e + 0xC8u) >> 12,
                                  (int)bus_read_u32(e + 0xC0u) >> 12, (int)bus_read_u32(e + 0xCCu) >> 12,
                                  (int)bus_read_u32(e + 0xC4u) >> 12, (int)bus_read_u32(e + 0xD0u) >> 12);
@@ -6758,6 +7172,41 @@ void assist_exec_override(void) {
 }
 void assist_check_override(void) {
     repair_cloak(g_wrap_assist_check, kAssistCheck, false, "help-build start");
+}
+
+// co-op fork (2026-12-09), DIAGNOSTIC ONLY: LB_TREELOG=1 logs every Attack
+// order the simulation executes (ARM 0x020842D0, the case-0x0F executor,
+// Sol batch 45 Q1): each argument that is an AttackCommand (type +0x0C 0x0F)
+// with its unit count (+0x1C), the first unit refs (u16 at [+0x18]), the
+// target ref (+0x2C) and TilePos (+0x34/+0x35), then the return value.
+// Without the variable it is a pure tail call.
+constexpr uint32_t kAttackExec = 0x020842D0u;
+void attack_exec_observer(void) {
+    static const bool on = std::getenv("LB_TREELOG") != nullptr;
+    void (*original)(void) = lb_dispatch_original(0, kAttackExec);
+    if (on) {
+        const uint32_t sim = bus_read_u32(0x021553D8u);
+        std::fprintf(stderr, "[lb_tree] attack exec t %u r0 %08X r1 %08X r2 %08X r3 %08X lr %08X\n",
+                     guest_ptr(sim) ? bus_read_u32(sim + 0x8B4u) : 0u,
+                     g_cpu.R[0], g_cpu.R[1], g_cpu.R[2], g_cpu.R[3], g_cpu.R[14]);
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t c = g_cpu.R[i];
+            if (!guest_ptr(c) || bus_read_u32(c + 0x0Cu) != 0x0Fu) continue;
+            const uint32_t n = bus_read_u32(c + 0x1Cu), d = bus_read_u32(c + 0x18u);
+            std::fprintf(stderr, "[lb_tree]   r%d AttackCommand owner/serial %04X units %u:", i,
+                         (unsigned)bus_read_u16(c + 0x10u), n);
+            for (uint32_t k = 0; guest_ptr(d) && k < n && k < 8u; ++k)
+                std::fprintf(stderr, " %04X", (unsigned)bus_read_u16(d + 2u * k));
+            std::fprintf(stderr, " target ref %04X tile %u,%u\n", (unsigned)bus_read_u16(c + 0x2Cu),
+                         (unsigned)bus_read_u8(c + 0x34u), (unsigned)bus_read_u8(c + 0x35u));
+        }
+        std::fflush(stderr);
+    }
+    if (original) original();
+    if (on) {
+        std::fprintf(stderr, "[lb_tree]   -> r0 %08X\n", g_cpu.R[0]);
+        std::fflush(stderr);
+    }
 }
 void repair_check_override(void) {
     repair_cloak(g_wrap_repair_check, kRepairCheck, false, "repair start");
@@ -8124,6 +8573,67 @@ constexpr uint32_t kCpuoSetLocal = 0x0204586Cu;     // thumb: FUN_0204586C (setu
 constexpr uint32_t kCpuoTurnRelease = 0x0208331Cu;  // arm: thunk_FUN_0208331C's target
 constexpr uint32_t kCpuoAiEvent = 0x0208AF38u;      // thumb: the AI module's event handler
 extern "C" void cpuo_set_local_override(void);
+extern "C" void coop_team_player_override(void);   /* co-op: lb_coop_cpu.inc */
+extern "C" void coop_cpu_seat_created(void);       /* co-op: lb_coop_cpu.inc */
+extern "C" void coop_cpu_note_setup(uint32_t setup); /* co-op: lb_coop_cpu.inc */
+extern "C" void coop_cpu_census_dump(uint32_t tick); /* co-op: lb_coop_cpu.inc */
+extern "C" void coop_tick_hash_override(void);       /* co-op: lb_coop_hash.inc */
+extern "C" void coop_event_copy_override(void);      /* co-op: lb_coop_story.inc */
+extern "C" void coop_set_mission_override(void);     /* co-op: lb_coop_story.inc */
+extern "C" void coop_four_faction_override(void);    /* co-op: lb_coop_four.inc */
+extern "C" int coop_four_player_of(unsigned id);       /* co-op: lb_coop_four.inc */
+extern "C" void coop_four_sheet_reload_override(void);   /* co-op: lb_coop_four.inc */
+extern "C" void coop_four_hero_slot_override(void);      /* co-op: lb_coop_four.inc */
+extern "C" void coop_four_hero_update_override(void);    /* co-op: lb_coop_four.inc */
+extern "C" void coop_four_drain_override(void);          /* lb_coop_four.inc */
+extern "C" uint32_t coop_four_lobby_rec(int p);          /* lb_coop_four.inc: the moved lobby records */
+extern "C" int coop_four_on(void);                       /* lb_coop_four.inc */
+extern "C" void coop_four_minibank_override(void);     /* lb_coop_four.inc: P4 minimap colour */
+extern "C" void lb_matchlog_send(int hosting, const char* map);   /* lb_overlay.cpp: Send my match logs */
+extern "C" void coop_four_minidot_a_override(void);    /* lb_coop_four.inc */
+extern "C" void coop_four_minidot_b_override(void);    /* lb_coop_four.inc */
+extern "C" void coop_four_award_override(void);          /* lb_coop_four.inc */
+extern "C" void coop_four_defeat_rest_override(void);    /* lb_coop_four.inc */
+extern "C" void coop_four_observer_override(void);       /* lb_coop_four.inc */
+extern "C" void coop_four_destroy_snapshot_override(void); /* lb_coop_four.inc */
+extern "C" void coop_four_score_screen_override(void);   /* lb_coop_four.inc */
+extern "C" void coop_four_match_over_override(void);     /* lb_coop_four.inc */
+extern "C" void coop_four_local_defeat_override(void);   /* lb_coop_four.inc */
+extern "C" void coop_four_bg_palette_override(void);     /* lb_coop_four.inc */
+extern "C" void coop_four_bridge_stamp_override(void);   /* lb_coop_four.inc */
+extern "C" void coop_four_note_ext_sheet(unsigned kind, int idx);   /* co-op: lb_coop_four.inc */
+extern "C" uint32_t coop_four_name_hash(uint32_t str);                 /* co-op: lb_coop_four.inc */
+extern "C" int coop_four_shared_slot(uint32_t army, uint32_t cat, uint32_t hash);   /* ditto */
+extern "C" void coop_four_note_shared(uint32_t army, uint32_t cat, uint32_t hash, int idx);
+extern "C" void coop_four_exact_lookup_override(void);                /* co-op: lb_coop_four.inc */
+extern "C" void coop_four_shared_reset(void);                          /* co-op: lb_coop_four.inc */
+extern "C" void coop_aiwork_override(void);          /* co-op test: lb_coop_story.inc */
+extern "C" void coop_aicall_override(void);          /* co-op test: lb_coop_story.inc */
+extern "C" void coop_storyopen_override(void);       /* co-op test: lb_coop_story.inc */
+extern "C" void coop_storyentry_override(void);      /* co-op test: lb_coop_story.inc */
+extern "C" void coop_heap_alloc_override(void);      /* co-op: lb_coop_story.inc (zeroed heap blocks online) */
+extern "C" void coop_heap_resize_override(void);     /* co-op: lb_coop_story.inc */
+extern "C" void coop_submit_override(void);          /* co-op: lb_coop_story.inc */
+extern "C" void coop_decode_override(void);          /* co-op: lb_coop_story.inc (step 4) */
+extern "C" void coop_decode_cleanup_override(void);  /* co-op: lb_coop_story.inc (four teams) */
+extern "C" void coop_move_apply_override(void);      /* co-op: lb_coop_story.inc, a diagnostic */
+extern "C" void coop_set_pending_override(void);     /* co-op: lb_coop_story.inc, a diagnostic */
+extern "C" void coop_team_result_override(void);     /* co-op: lb_coop_story.inc (the win for both) */
+extern "C" void coop_progress_commit_override(void); /* co-op: lb_coop_story.inc (the win for both) */
+extern "C" void coop_pause_link_event_override(void); /* co-op: lb_coop_story.inc (partner left after the win) */
+extern "C" void coop_briefing_play_override(void);   /* co-op: lb_coop_story.inc (Play together) */
+extern "C" void coop_quickdialog_cb_override(void);  /* co-op: lb_coop_story.inc (Play together) */
+extern "C" void coop_host_start_override(void);      /* co-op: lb_coop_story.inc (Play together) */
+extern "C" void coop_net_reset_override(void);       /* co-op: lb_coop_story.inc (Play together) */
+extern "C" void coop_screen_open_override(void);     /* co-op: lb_coop_story.inc (Play together) */
+extern "C" void coop_lobby_leave_yes_observer(void); /* co-op: lb_coop_story.inc, diagnostics */
+extern "C" void coop_lobby_event_observer(void);     /* co-op: lb_coop_story.inc, diagnostics */
+extern "C" void coop_host_ready_override(void);      /* co-op: lb_coop_story.inc (direct hosting) */
+extern "C" void coop_pan_task_override(void);        /* co-op: lb_coop_story.inc (camera pan deadline) */
+extern "C" void coop_draw_override(void);            /* co-op: lb_coop_hash.inc, a diagnostic */
+extern "C" void coop_victory_effect_override(void);  /* co-op: lb_coop_hash.inc, a diagnostic */
+extern "C" void coop_ai_draw_override(void);         /* co-op: lb_coop_hash.inc, a diagnostic */
+extern "C" void coop_ai_plan_override(void);         /* co-op: lb_coop_hash.inc, a diagnostic */
 extern "C" void cpuo_turn_override(void);
 extern "C" void cpuo_ai_event_override(void);
 
@@ -8264,6 +8774,7 @@ void teal_clamp_setup() {
 }
 
 // Per frame: the bounds (code patches while on, restored while off) and the clamp.
+extern "C" void coop_four_tick(void);   /* lb_coop_four.inc */
 void teal_tick() {
     const bool live = lb_teal_live() != 0;
     for (uint32_t a : kTealBounds) {
@@ -8440,7 +8951,7 @@ void roster_build_override(void) {
         unsigned char r[20];
         for (uint32_t i = 0; i < 20u; ++i) r[i] = (unsigned char)bus_read_u8(rec + i);
         char why[512];
-        const int player_no = (int)bus_read_u8(g_cpu.R[0] + 0x30u) - 0x84;
+        const int player_no = coop_four_player_of(bus_read_u8(g_cpu.R[0] + 0x30u));   // 0x84+i; 0x82 = 4th (LB_FOUR)
         if (player_no == 0) {
             // Each slot's team colour as the match is built (a player reported
             // a Yellow pick shown as Teal online): the setup's u32s at +0xDC,
@@ -8452,9 +8963,10 @@ void roster_build_override(void) {
                 at += std::snprintf(line + at, sizeof line - (size_t)at, " %u",
                                     bus_read_u32(setup + 0xDCu + 4u * s));
             at += std::snprintf(line + at, sizeof line - (size_t)at, "; lobby");
-            for (uint32_t s = 0; s < 3u; ++s)
-                at += std::snprintf(line + at, sizeof line - (size_t)at, " %u",
-                                    (bus_read_u8(0x0215B814u + 0x2Cu * s + 0x20u) >> 2) & 7u);
+            for (int s = 0; s < 4; ++s)   // co-op fork: the moved records with four players
+                if (const uint32_t rec = coop_four_lobby_rec(s))
+                    at += std::snprintf(line + at, sizeof line - (size_t)at, " %u",
+                                        (bus_read_u8(rec + 0x20u) >> 2) & 7u);
             std::snprintf(line + at, sizeof line - (size_t)at, "; teal %s; net %d; self %u\n",
                           lb_teal_live() ? "live" : "off", lb_net_guest_state(),
                           (unsigned)bus_read_u16(0x02158AE0u));
@@ -8479,7 +8991,7 @@ void roster_build_override(void) {
         const bool banned_swap = swap != 0;
         // docs/428: what this player fields, for the match picture (after the
         // bans, so a King swap is what it shows). Observer only.
-        lb_matchpic_note_player((int)bus_read_u8(g_cpu.R[0] + 0x30u) - 0x84, r);
+        lb_matchpic_note_player(coop_four_player_of(bus_read_u8(g_cpu.R[0] + 0x30u)), r);
         if (banned_swap) {
             for (uint32_t i = 0; i < 20u; ++i) bus_write_u8(rec + i, r[i]);
             if (swap == 2)
@@ -9275,11 +9787,13 @@ extern "C" void lb_area_heal_tick(void) {
 }
 
 extern "C" void lb_teal_screen_fix(uint32_t screen);   /* below, docs/412 */
+extern "C" void coop_four_note_screen(uint32_t screen);   /* co-op: lb_coop_four.inc */
 void screen_update_override(void) {
     void (*original)(void) = lb_dispatch_original(0, kScreenUpdate);
     ++g_kb_vblanks;   // (counts updates; only the difference matters)
     lb_teal_screen_fix(g_cpu.R[0]);   // docs/412: teal's frames, after the screen's own
     lb_rejoin_note_screen(g_cpu.R[0]);   // the rejoin after a content reload
+    coop_four_note_screen(g_cpu.R[0]);   // co-op fork: four players' lobby line
     if (!g_title_seen && guest_ptr(g_cpu.R[0]) && bus_read_u32(g_cpu.R[0]) == 0x0214DDF4u) {
         g_title_seen = true;
         if (lb_setting_skip_intro() && !g_skip_logged) {
@@ -11034,8 +11548,8 @@ bool lb_net_is_hosting_state() {
 // mirror (0x0215B7E4 + 0x14). -1 before an army is chosen.
 extern "C" int lb_net_local_hero(void) {
     const uint32_t self = bus_read_u16(0x02158AE0u);
-    const uint32_t at[2] = {self < 3u ? 0x0215B814u + 0x2Cu * self + 0x14u : 0u,
-                            0x0215B7F8u};
+    const uint32_t rec = coop_four_lobby_rec((int)self);   // co-op fork: the moved records too
+    const uint32_t at[2] = {rec ? rec + 0x14u : 0u, 0x0215B7F8u};
     for (uint32_t a : at) {
         if (!a) continue;
         const unsigned bp = bus_read_u16(a);
@@ -11116,7 +11630,8 @@ void lobby_names_filter(uint32_t pkt) {
         if (on) filter_lobby_name(pkt + 4u);
     } else if (type == 2u) {
         const uint32_t self = bus_read_u16(0x02158AE0u);
-        for (uint32_t k = 0; k < 3u; ++k) {
+        const uint32_t players = coop_four_on() ? 4u : 3u;   // co-op fork: player 4's name too
+        for (uint32_t k = 0; k < players; ++k) {
             const uint32_t e = pkt + 0x16u + 0x18u * k;
             if (!(bus_read_u8(e + 0x15u) & 1u)) continue;
             if (k == self && lobby_joined() && bus_read_u8(e + 0x16u) == 0u)
@@ -11913,6 +12428,7 @@ void creature_tint_prepare() {
     creature_test_cam();
     lb_creature_test_flip();
     lb_creature_watch();
+    movie_skip_tick();   // co-op fork: cutscene Skip
     lb_test_drive();
     if (!lb_creatures_live() || !lb_setting_creature_tint()) return;
     {   // Only in a battle: in the menus nothing is read or written.
@@ -12936,6 +13452,10 @@ bool mext_ready() {
     if (g_mext_gen == g_boot_gen) return g_mext_ok;
     g_mext_gen = g_boot_gen;
     g_mext_ok = false;
+    if (std::getenv("LB_TEST_MEXT_OFF")) {   // test aid: leave 0x023F9010.. unclaimed (who else writes there?)
+        std::fprintf(stderr, "[lb_models] LB_TEST_MEXT_OFF: the extension is not claimed\n");
+        return false;
+    }
     bool zero = true;
     for (uint32_t a = kModelExt; a < kModelExt + 0x6Cu * kModelExtN && zero; a += 4u)
         zero = bus_read_u32(a) == 0u;
@@ -12960,18 +13480,126 @@ bool mext_ready() {
 int model_rec_count() { return mext_ready() ? kModelBase + kModelExtN : kModelBase; }
 int model_rec_alloc_limit() { return lb_setting_big_sprite_pool() ? model_rec_count() : kModelBase; }
 
+// DIAGNOSTIC (co-op fork, Sol batch 38 Q4): the model records' lifecycle, so
+// "no model record free" can be told apart as a duplicate load, a late
+// completion or a real shortage. One [lb_modeldiag] line per event: loader
+// entry, each allocation, reset entry and reset done; at most 128 lines per
+// load, then one suppression line. Host reads only, and never mext_ready() or
+// model_rec_count() (they would claim the extension): the extension is read
+// only once this boot has claimed it. Snapshot: k=f (free) or
+// k=blueprint/team[M model][A animation]; ctx = bytes +0..+A of the loader
+// context 0x02151F40, raw. Not done: tagging the asynchronous completions
+// (0x02036494 / 0x0203672C). LB_MODELDIAG=0 turns it off.
+unsigned g_mdiag_load = 0u, g_mdiag_reset = 0u, g_mdiag_lines = 0u;
+bool mdiag_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("LB_MODELDIAG");
+        return !(v && v[0] == '0');
+    }();
+    return on;
+}
+bool mdiag_line() {
+    if (!mdiag_on()) return false;
+    if (g_mdiag_lines == 128u) {
+        ++g_mdiag_lines;
+        std::fprintf(stderr, "[lb_modeldiag] load %u: 128 lines, the rest of this load is not logged\n",
+                     g_mdiag_load);
+    }
+    if (g_mdiag_lines >= 128u) return false;
+    ++g_mdiag_lines;
+    return true;
+}
+int mdiag_scan() { return (g_mext_gen == g_boot_gen && g_mext_ok) ? kModelBase + kModelExtN : kModelBase; }
+std::string mdiag_snapshot() {
+    std::string s;
+    char b[64];
+    int used = 0;
+    const int n = mdiag_scan();
+    for (int k = 0; k < n; ++k) {
+        const uint32_t m = model_rec(k);
+        if (bus_read_u8(m + 0x60u) != 0u) {
+            std::snprintf(b, sizeof b, " %d=f", k);
+        } else {
+            ++used;
+            std::snprintf(b, sizeof b, " %d=%X/%X%s%s", k, bus_read_u32(m + 0x64u), bus_read_u32(m + 0x68u),
+                          bus_read_u32(m + 0x54u) ? "M" : "", bus_read_u32(m + 0x58u) ? "A" : "");
+        }
+        s += b;
+    }
+    std::snprintf(b, sizeof b, " | used %d/%d%s | ctx", used, n,
+                  n == kModelBase ? " (extension not claimed)" : "");
+    s += b;
+    for (uint32_t o = 0; o <= 0xAu; ++o) {
+        std::snprintf(b, sizeof b, " %02X", bus_read_u8(0x02151F40u + o));
+        s += b;
+    }
+    return s;
+}
+
 void model_alloc_override(void) {
     int r = -1;
     for (int k = 0; k < model_rec_alloc_limit() && r < 0; ++k)
+        if (bus_read_u8(model_rec(k) + 0x60u) != 0u) r = k;
+    // Co-op fork (Sol batch 35 Q4): with the larger pool off, a level needing
+    // more than 12 (four stock armies need 16) used to get -1 and the loader
+    // (0x02035DC4..0x02035DE8) wrote that record's fields 0x6C BEFORE the
+    // array. The extension's records are drawn the same way, so they are given
+    // out rather than nothing.
+    for (int k = model_rec_alloc_limit(); k < model_rec_count() && r < 0; ++k)
         if (bus_read_u8(model_rec(k) + 0x60u) != 0u) r = k;
     if (r >= kModelBase) {
         static int said = 0;
         if (said++ < 4)
             std::fprintf(stderr, "[lb_models] model record %d (an extension one) given out\n", r);
     }
+    if (r < 0) {
+        static int said = 0;
+        if (said++ < 4)
+            // NOT a clean drop (Sol batch 36 Q2): the load's counters and both
+            // requests still go out, and its completion (0x020364B0/0x02036740)
+            // looks the key up again and writes into whichever record that finds.
+            std::fprintf(stderr, "[lb_models] no model record free (all %d in use): this model's load "
+                         "goes ahead without a record of its own; its completion can land on another "
+                         "model's record\n", model_rec_count());
+    }
+    if (mdiag_on()) {   // diagnostic (Sol batch 38 Q4)
+        const uint32_t lr = g_cpu.R[14];
+        const bool known = lr == 0x02035DC4u;   // the loader 0x02035DC0: r7 Team*, r9 roster entry
+        uint32_t bp = 0xFFFFFFFFu, team = 0xFFFFFFFFu;
+        if (known) {
+            const uint32_t e = guest_ptr(g_cpu.R[9]) ? bus_read_u32(g_cpu.R[9] + 4u) : 0u;
+            if (guest_ptr(e)) bp = bus_read_u16(e + 4u);
+            if (guest_ptr(g_cpu.R[7])) team = bus_read_u8(g_cpu.R[7] + 0x14u);
+        }
+        int dup = -1;
+        if (known)
+            for (int k = 0; k < mdiag_scan() && dup < 0; ++k) {
+                const uint32_t m = model_rec(k);
+                if (bus_read_u8(m + 0x60u) == 0u && bus_read_u32(m + 0x64u) == bp &&
+                    bus_read_u32(m + 0x68u) == team)
+                    dup = k;
+            }
+        if (mdiag_line()) {
+            if (r < 0 || dup >= 0)
+                std::fprintf(stderr, "[lb_modeldiag] load %u alloc lr=%08X bp=%X team=%X -> %d%s%s:%s\n",
+                             g_mdiag_load, lr, bp, team, r,
+                             dup >= 0 ? " DUPLICATE of record " : "", dup >= 0 ? std::to_string(dup).c_str() : "",
+                             mdiag_snapshot().c_str());
+            else
+                std::fprintf(stderr, "[lb_modeldiag] load %u alloc lr=%08X bp=%X team=%X -> %d\n",
+                             g_mdiag_load, lr, bp, team, r);
+        }
+    }
     g_cpu.R[0] = (uint32_t)r;
     lb_override_return();
 }
+// Co-op fork (Sol batch 35 Q4): where a record the loader could not get is
+// written (+0x60/+0x64/+0x68 only, 0x02035DD8..0x02035DE8): a spare 0x6C in
+// the free stretch 0x023F9B80..0x023F9BFF (after the pause-score header,
+// before the map-mark copy at 0x023F9C00), never scanned as a model. This
+// only keeps those three writes off the bytes before the array; the load
+// itself is not skipped (see model_alloc_override).
+constexpr uint32_t kModelScratch = 0x023F9B80u;
 void model_find_override(void) {
     const uint32_t bp = g_cpu.R[0], team = g_cpu.R[1];
     uint32_t out = 0u, same_bp = 0u;
@@ -13002,9 +13630,9 @@ void model_find_override(void) {
 }
 void model_at_override(void) {
     const int k = (int)g_cpu.R[0];
-    // -1 (no free record) keeps the cartridge's arithmetic, 0x6C before the
-    // array, exactly as it was.
-    g_cpu.R[0] = (k >= 0 && k < model_rec_count()) ? model_rec(k) : 0x02150BA0u + 0x6Cu * (uint32_t)k;
+    // -1 (no free record) gets the scratch record, not the cartridge's
+    // arithmetic (0x6C before the array: whatever lives there was overwritten).
+    g_cpu.R[0] = (k >= 0 && k < model_rec_count()) ? model_rec(k) : kModelScratch;
     lb_override_return();
 }
 void model_reset_override(void) {
@@ -13023,12 +13651,25 @@ void model_reset_override(void) {
             runtime_dispatch_with_exchange(kModelReset);
             return;
         }
-        if (w.a == 2u) bus_write_u32(kModelResetLit, 0x02150BA0u);
+        if (w.a == 2u) {
+            bus_write_u32(kModelResetLit, 0x02150BA0u);
+            if (mdiag_line())   // diagnostic (Sol batch 38 Q4): both halves done
+                std::fprintf(stderr, "[lb_modeldiag] reset %u done:%s\n", g_mdiag_reset,
+                             mdiag_snapshot().c_str());
+        }
         wrap_finish(w);
         return;
     }
+    if (mdiag_on()) {   // diagnostic (Sol batch 38 Q4)
+        ++g_mdiag_reset;
+        if (mdiag_line())
+            std::fprintf(stderr, "[lb_modeldiag] reset %u enter lr=%08X (load %u):%s\n", g_mdiag_reset,
+                         g_cpu.R[14], g_mdiag_load, mdiag_snapshot().c_str());
+    }
     if (!mext_ready()) {   // no extension: the cartridge's body, unchanged
         if (original) original();
+        if (mdiag_line())
+            std::fprintf(stderr, "[lb_modeldiag] reset %u done:%s\n", g_mdiag_reset, mdiag_snapshot().c_str());
         return;
     }
     w.a = 1u;
@@ -13491,10 +14132,17 @@ const NdsDispatchEntry kOverrideTable[] = {
     /* ARM. BR-0053: a mountains unit's cell check takes no area. */
     {kCellCheck, 0u, cell_check_override, nullptr},        /* 0x02001938 */
     {kEbpLoaded, 0u, ebp_loaded_override, nullptr},        /* 0x02001EE0 */
+    /* ARM. co-op fork, four players (LB_FOUR): the faction registry lookup from
+       the versus seating (lr 0x020F53C0) seats ordinal 3 on 0x82 instead of the
+       0x87 no-faction sentinel (Sol batch 22). Otherwise a pure tail call. */
+    {0x020029DCu, 0u, coop_four_faction_override, nullptr}, /* 0x020029DC */
     /* Thumb. A world position to its tile cell (x/24, y/16 through FX_Div,
        four divider round trips): with Native Game Logic, here (docs/479).
        Otherwise a pure tail call. */
     {kPosToCell, 1u, pos_to_cell_override, nullptr},       /* 0x020085A0 */
+    /* ARM. co-op: the event parameter copy; from the multiplayer start only, a
+       story mission's parameters instead (LB_COOP_STORY, lb_coop_story.inc). */
+    {0x0200ADC0u, 0u, coop_event_copy_override, nullptr},  /* 0x0200ADC0 */
     /* ARM. The animation set of a new entity (from Task_View_Update): a custom
        unit drawn with a model, or with another unit's sheets, gets that kind's
        set (docs/492). Otherwise a pure tail call. */
@@ -13504,10 +14152,22 @@ const NdsDispatchEntry kOverrideTable[] = {
     {kModelAt, 0u, model_at_override, nullptr},           /* 0x0200D15C */
     {kModelReset, 0u, model_reset_override, nullptr},     /* 0x0200D1C0 */
     {kAnimFactory, 0u, anim_factory_override, nullptr},    /* 0x0200D504 */
+    /* ARM. Four players: the bridge-deck stamp, right after the wall stamp on the
+       same cells; team 3's coloured wall cells get player 4's tiles
+       (lb_coop_four.inc). Otherwise a pure tail call. */
+    {0x0200D8A8u, 0u, coop_four_bridge_stamp_override, nullptr}, /* 0x0200D8A8 */
     /* ARM. THE DECOMPILATION'S FIRST GRADED FUNCTION, not a patch. With
        LB_SHADOW unset this delegates to the cartridge and only counts; with
        LB_SHADOW=native it runs src/battles/registry.c instead. docs/333. */
     {kRegistryFind, 0u, registry_find_shadow, nullptr},    /* 0x02016A00 */
+    /* ARM. co-op diagnostic: Battles::VictoryEffect.s maker (effect table
+       0x0201678C); LB_COOP_VICTORYLOG logs who made one. Else a tail call. */
+    {0x020234C0u, 0u, coop_victory_effect_override, nullptr}, /* 0x020234C0 */
+    /* ARM. co-op four players: the fourth army's minimap colour (entry 15
+       instead of white 14), multiplayer-kind matches only. */
+    {0x02025B44u, 0u, coop_four_minidot_a_override, nullptr}, /* 0x02025B44 */
+    {0x02025C14u, 0u, coop_four_minidot_b_override, nullptr}, /* 0x02025C14 */
+    {0x02028E38u, 0u, coop_four_minibank_override, nullptr},  /* 0x02028E38 */
     /* ARM. The army screen's front-end player card: the Wolf has none, so it
        gets the "unknown" card (docs/436). Otherwise a pure tail call. */
     /* ARM. The billboard quad draw, from Unit_BuildBillboard's call only: an
@@ -13518,8 +14178,29 @@ const NdsDispatchEntry kOverrideTable[] = {
        the 33 goes to the extension table; a page byte for it names its index
        there. Otherwise pure tail calls. */
     {kSprSlotAlloc, 0u, spr_slot_alloc_override, nullptr}, /* 0x0202DD18 */
+    /* ARM. Four players: the hero sheet slot of team handle 3 (lb_coop_four.inc).
+       Otherwise a pure tail call. */
+    {0x0202DE70u, 0u, coop_four_hero_slot_override, nullptr}, /* 0x0202DE70 */
+    /* ARM. Four players: the mounted unit's exact sheet lookup finds the shared
+       building sheet of an army past three (lb_coop_four.inc). Else a tail call. */
+    {0x0202DE80u, 0u, coop_four_exact_lookup_override, nullptr}, /* 0x0202DE80 */
     {kSprPageWrite, 0u, spr_page_write_override, nullptr}, /* 0x0202E014 */
+    /* ARM. Four players: a sheet reload of an extension slot reads the extension
+       table (lb_coop_four.inc). Otherwise a pure tail call. */
+    {0x0202E3B4u, 0u, coop_four_sheet_reload_override, nullptr}, /* 0x0202E3B4 */
+    /* ARM. Four players: the sprite manager's ready drain replays a kept hero
+       update of an extension slot (lb_coop_four.inc). Otherwise a tail call. */
+    {0x0202E418u, 0u, coop_four_drain_override, nullptr}, /* 0x0202E418 */
     {kFeCard, 0u, fe_card_override, nullptr},              /* 0x02030A70 */
+    /* ARM. Four players: hero updates for extension slots (lb_coop_four.inc). */
+    {0x02031764u, 0u, coop_four_hero_update_override, nullptr}, /* 0x02031764 */
+    /* Experimental host-backed army textures (opt-in LB_TEXSTORE). */
+    {0x0203190Cu, 0u, lb_texture_complete_override, nullptr}, /* 0x0203190C */
+    {0x02031CCCu, 0u, lb_texture_free_override, nullptr}, /* 0x02031CCC */
+    {0x020328C4u, 0u, lb_texture_alloc_override, nullptr}, /* 0x020328C4 */
+    /* ARM. Four players: the terrain palette's team shades, team 3's too
+       (lb_coop_four.inc). Otherwise a pure tail call. */
+    {0x02034D84u, 0u, coop_four_bg_palette_override, nullptr}, /* 0x02034D84 */
     /* ARM. The level's model records: a custom unit drawn with a model gets
        one (docs/492). Otherwise a pure tail call. */
     {kModelLoad, 0u, model_load_override, nullptr},        /* 0x02035C48 */
@@ -13579,10 +14260,18 @@ const NdsDispatchEntry kOverrideTable[] = {
        gets the online computer player's seat in front of it; otherwise a
        pure tail call. docs/495. */
     {kCpuoSetLocal, 1u, cpuo_set_local_override, nullptr}, /* 0x0204586C */
+    /* Thumb. co-op: set the active mission; from the multiplayer start only, the
+       story mission instead (LB_COOP_STORY, lb_coop_story.inc). */
+    {0x02045A30u, 1u, coop_set_mission_override, nullptr}, /* 0x02045A30 */
     /* Thumb. MultiplayerMissionBase::v06: allies the computers when asked
        (docs/414); otherwise a pure tail call. */
     {kMissionV06, 1u, ai_opp_v06_override, nullptr},        /* 0x02045BC8 */
     {kRegisterMissions, 1u, register_missions_override, nullptr}, /* 0x02045E50 */
+    /* Thumb. co-op: the scripted camera pan's task; in a co-op story its end
+       tick is start + a fixed time (lb_coop_story.inc). Otherwise a pure
+       tail call. */
+    {0x020490E8u, 1u, coop_pan_task_override, nullptr},    /* 0x020490E8 */
+    {0x0204C210u, 0u, lb_texture_quad_override, nullptr}, /* 0x0204C210 */
     /* Generic VRAM transfer. Passes everything through untouched except the
        one source that is the guest's selection box, which it blanks first. */
     {kGfxTransfer, 0u, gfx_transfer_observer, nullptr},    /* 0x0204E0E0 */
@@ -13590,11 +14279,15 @@ const NdsDispatchEntry kOverrideTable[] = {
        the Custom and Random portraits (docs/390). Otherwise a pure tail
        call. */
     {kImageXfer, 0u, image_xfer_override, nullptr},        /* 0x0204E1D0 */
+    {0x0204EB40u, 0u, lb_texture_transfer_override, nullptr}, /* 0x0204EB40 */
     /* ARM. The dragons' fire breath: a custom unit on a dragon's model with
        "attack_anim": "breath" reads blueprint number 8 inside it (docs/496).
        Otherwise a pure tail call. */
     {kDragonBreath, 0u, dragon_breath_override, nullptr},  /* 0x0205152C */
     {kSetOwner, 0u, set_owner_override, nullptr},          /* 0x020598C4 */
+    /* ARM. co-op diagnostic: a unit's pending command is set (LB_COOP_CMDLOG);
+       otherwise a pure tail call. */
+    {0x0205A03Cu, 0u, coop_set_pending_override, nullptr}, /* 0x0205A03C */
     /* ARM. "Is this unit in state N": with Stunned Heroes Can Cast, a hero
        asked about state 0xB by the HUD or the AI hero answers no (docs/453).
        Otherwise a pure tail call. */
@@ -13646,8 +14339,20 @@ const NdsDispatchEntry kOverrideTable[] = {
        "upgrade complete" chime is skipped (setting, BR-0067, docs/477);
        otherwise a pure tail call. Reached only through its vtable. */
     {kResearchStep, 0u, research_step_override, nullptr},  /* 0x02073544 */
+    /* ARM. 2v2: the local-defeat display branch; the fog layer is put back for a
+       beaten player with a living teammate (lb_coop_four.inc). Else a tail call. */
+    {0x02075970u, 0u, coop_four_local_defeat_override, nullptr}, /* 0x02075970 */
     /* ARM, a leaf. A damage spell's startup frames: the Balance value for
        the spell, else a pure tail call (docs/488). */
+    /* ARM. 2v2: the match-over award of result 2 to every undecided player; an
+       eliminated player allied both ways with one of them is undecided again
+       first, so the side wins together (lb_coop_four.inc). Else a tail call. */
+    {0x02075CECu, 0u, coop_four_award_override, nullptr},  /* 0x02075CEC */
+    /* ARM. 2v2: a single-winner rule's "everyone else loses" gives the winner's
+       partner the win first (lb_coop_four.inc). Otherwise a tail call. */
+    {0x02075D40u, 0u, coop_four_defeat_rest_override, nullptr}, /* 0x02075D40 */
+    /* ARM. 2v2: match over; the winners are recorded for the final ranks. */
+    {0x02075D94u, 0u, coop_four_match_over_override, nullptr}, /* 0x02075D94 */
     {kSpellStartup, 0u, spell_startup_override, nullptr},  /* 0x02076F14 */
     /* ARM. The EMP/ESP tick's stun step: victims whose blueprint is EMP or
        ESP immune are marked done first; otherwise a pure tail call. docs/463. */
@@ -13671,12 +14376,33 @@ const NdsDispatchEntry kOverrideTable[] = {
     /* ARM. SG-0115: a simulation turn released; while an online computer
        player is seated its script and commands go in front of it; otherwise
        a pure tail call. docs/495. */
+    /* ARM. co-op step 4: the command decoder; in a co-op story the guest's
+       station decodes in bucket 3, or with its own state in bucket 0 where a
+       story team uses id 3 (lb_coop_story.inc). Otherwise a pure tail call. */
+    {0x02082F38u, 0u, coop_decode_override, nullptr},      /* 0x02082F38 */
+    /* ARM. co-op, four-team missions: the decoder cleanup also frees the guest's own
+       decoder state (lb_coop_story.inc). Otherwise a pure tail call. */
+    {0x02082FF4u, 0u, coop_decode_cleanup_override, nullptr},      /* 0x02082FF4 */
     {kCpuoTurnRelease, 0u, cpuo_turn_override, nullptr},   /* 0x0208331C */
+    /* ARM. co-op: the simulation tick; a world checksum at its entry, then a pure tail call
+       (LB_COOP_SYNCHASH, lb_coop_hash.inc). */
+    {0x020836A0u, 0u, coop_tick_hash_override, nullptr},   /* 0x020836A0 */
     /* ARM. AssistStructureCommand's executor: as the assist check (docs/488). */
     {kAssistCmdExec, 0u, assist_exec_override, nullptr},   /* 0x02084218 */
+    /* ARM. Diagnostic: LB_TREELOG=1 logs each executed Attack order
+       (Sol batch 45 Q1); otherwise a pure tail call. */
+    {kAttackExec, 0u, attack_exec_observer, nullptr},      /* 0x020842D0 */
+    /* ARM. co-op diagnostic: the Move handler logs each applied Move
+       (LB_COOP_APPLYLOG); otherwise a pure tail call. */
+    {0x020848ACu, 0u, coop_move_apply_override, nullptr},  /* 0x020848AC */
+    /* ARM. co-op: team -> player id; the online computer's start army (lb_coop_cpu.inc). */
+    {0x020851F8u, 0u, coop_team_player_override, nullptr},  /* 0x020851F8 */
     /* ARM. A team's bricks: a Gold Brick's worth, else a pure tail call.
        docs/416. */
     {kTeamAddBricks, 0u, team_add_bricks_override, nullptr}, /* 0x020866E0 */
+    /* ARM. co-op: the team-result event; latches the story human's result
+       (lb_coop_story.inc). Otherwise a pure tail call. */
+    {0x02086864u, 0u, coop_team_result_override, nullptr}, /* 0x02086864 */
     /* ARM. Observer only (LB_AI_CENSUS): the mine-site finder's cell tests,
        from its one call (LR 0x02092C0D). Registered only with the variable.
        SG-0032 / docs/444. */
@@ -13695,7 +14421,13 @@ const NdsDispatchEntry kOverrideTable[] = {
        CreateGameEvent builds the computer player's AI in front of it;
        otherwise a pure tail call. (Not FUN_0208AF58: SG-0002's patch.)
        docs/495. */
+    /* Thumb. co-op diagnostic: the AI's random-number wrapper notes its caller
+       (LB_COOP_DRAWLOG); otherwise a pure tail call. */
+    {0x0208AF10u, 1u, coop_ai_draw_override, nullptr},     /* 0x0208AF10 */
     {kCpuoAiEvent, 1u, cpuo_ai_event_override, nullptr},   /* 0x0208AF38 */
+    /* Thumb. co-op diagnostic: the AI task's callback, counted per tick
+       (LB_COOP_DRAWLOG); otherwise a pure tail call. */
+    {0x0208B01Cu, 1u, coop_ai_plan_override, nullptr},     /* 0x0208B01C */
     /* Thumb. BR-0069: the building the AI trains a unit in, by the player's
        rule where the two differ (never for a stock record), or a custom
        unit's trained_at (SG-0093, docs/476); otherwise a pure tail call.
@@ -13705,12 +14437,19 @@ const NdsDispatchEntry kOverrideTable[] = {
        out towers already upgrading (setting); then a pure tail call.
        docs/472. */
     {kAiUpgradePick, 1u, ai_upgrade_pick_override, nullptr}, /* 0x02092880 */
+    /* Thumb. co-op TEST (LB_COOP_SUBMITLOG): the AI worker decision. */
+    {0x02094C38u, 1u, coop_aicall_override, nullptr},     /* 0x02094C38 */
+    /* Thumb. co-op TEST (LB_COOP_SUBMITLOG): the AI worker routine's inputs. */
+    {0x020965ECu, 1u, coop_aiwork_override, nullptr},     /* 0x020965EC */
     /* Thumb. Observer only (LB_AI_CENSUS): the AI's mine and bridge build
        requests. Registered only with the variable. SG-0032 / docs/444. */
     {kAiQueueBuild, 1u, ai_queue_build_observer, nullptr}, /* 0x02097374 */
     /* Thumb. FogMap_FillCircle: with Native Game Logic, filled here
        (docs/479). Otherwise a pure tail call. */
     {kFogCircle, 1u, fog_circle_override, nullptr},        /* 0x020A16B4 */
+    /* Thumb. 2v2: a beaten player whose partner plays is not an observer, so
+       the fog stays the team's (lb_coop_four.inc). Otherwise a tail call. */
+    {0x020A223Cu, 1u, coop_four_observer_override, nullptr}, /* 0x020A223C */
     /* Thumb. The match setup's step: with Start Position set (Free Play,
        offline), stage 3's deal of the starts is rearranged after it returns
        (SG-0081, docs/483). Otherwise a pure tail call. */
@@ -13728,6 +14467,13 @@ const NdsDispatchEntry kOverrideTable[] = {
     /* Thumb. The floating number: a Gold Brick's, else a pure tail call.
        docs/416. */
     {kFloatNumber, 1u, float_number_override, nullptr},    /* 0x020A6680 */
+    /* Thumb. 2v2: at teardown (from 0x020A6B4D) the final ranks: each PC's own
+       winner first, unique ranks (lb_coop_four.inc). Otherwise a tail call. */
+    {0x020A6FE8u, 1u, coop_four_destroy_snapshot_override, nullptr}, /* 0x020A6FE8 */
+    /* Thumb. co-op: stage 9's progress commit; on a latched co-op story win,
+       marks the mission complete first (lb_coop_story.inc). Otherwise a pure
+       tail call. */
+    {0x020A8630u, 1u, coop_progress_commit_override, nullptr}, /* 0x020A8630 */
     /* Control for the one below: docs/260 puts this ON the click path.
        Observer only, LB_CLICKDISPATCH=1. */
     {kTouchRect, 1u, touch_rect_observer, nullptr},        /* 0x020A8794 */
@@ -13750,6 +14496,13 @@ const NdsDispatchEntry kOverrideTable[] = {
     {kRestCheck, 0u, rest_check_override, nullptr},        /* 0x020AC240 */
     /* Thumb. BR-0029: no font reload after Options' Save in a battle. */
     {kOptionsUpdate, 1u, options_update_override, nullptr}, /* 0x020AD5D8 */
+    /* Thumb. co-op: the briefing's offline start; from briefing Play it asks
+       alone/together first (lb_coop_story.inc). Otherwise a pure tail call. */
+    {0x020B05E4u, 1u, coop_briefing_play_override, nullptr}, /* 0x020B05E4 */
+    /* Thumb. co-op TEST (LB_COOP_ENDLOG): the story screen's mission entry. */
+    {0x020B0BB0u, 1u, coop_storyentry_override, nullptr}, /* 0x020B0BB0 */
+    /* Thumb. co-op TEST (LB_COOP_ENDLOG): the story screen's open. */
+    {0x020B3324u, 1u, coop_storyopen_override, nullptr}, /* 0x020B3324 */
     /* Observer only, and only speaks with LB_MARKERLOG=1. */
     /* Thumb. Free Play's opponent mapper: Custom and Random answer 133 and
        queue their army; the six factions are a pure tail call. docs/384. */
@@ -13767,6 +14520,16 @@ const NdsDispatchEntry kOverrideTable[] = {
     /* Thumb. The army screen's list fill: an observer that starts the scroll
        window's count (docs/450); then a pure tail call. */
     {kArmyListFill, 1u, army_list_fill_observer, nullptr}, /* 0x020B96FC */
+    /* Thumb. co-op: HostLobby's Start; with a co-op mission armed, declined
+       (as its own not-ready path) until the guest confirmed it and has it
+       unlocked (lb_coop_story.inc). Otherwise a pure tail call. */
+    /* Thumb. co-op diagnostics: HostLobby's event handler; observer only
+       (lb_coop_story.inc). */
+    {0x020BA200u, 1u, coop_lobby_event_observer, nullptr}, /* 0x020BA200 */
+    {0x020BA65Cu, 1u, coop_host_start_override, nullptr},  /* 0x020BA65C */
+    /* Thumb. co-op diagnostics: the lobby leave question's callback;
+       observer only (lb_coop_story.inc). */
+    {0x020BA7A8u, 1u, coop_lobby_leave_yes_observer, nullptr}, /* 0x020BA7A8 */
     /* Thumb. LobbySettings::virtual_09: the map label is redrawn when the
        lobby's mission is not the one drawn; then a tail call. docs/455. */
     {kLobbySettingsTick, 1u, lobby_settings_tick_override, nullptr}, /* 0x020BE228 */
@@ -13783,10 +14546,24 @@ const NdsDispatchEntry kOverrideTable[] = {
     {kMapListFill, 1u, map_list_fill_override, nullptr},   /* 0x020C48B0 */
     {kMapConfirm, 1u, map_confirm_override, nullptr},      /* 0x020C53E4 */
     {kMapPreview, 1u, map_preview_override, nullptr},      /* 0x020C5444 */
+    /* Thumb. 2v2: SkirmishScore's factory; the final ranks first (lb_coop_four.inc). */
+    {0x020C5618u, 1u, coop_four_score_screen_override, nullptr}, /* 0x020C5618 */
     /* ARM. The end screen's picture name: a custom hero's index reads as its
        template's for the call, and its own end picture's name is put in the
        widget after it (docs/487); otherwise a pure tail call. */
     {kEndPicture, 0u, end_picture_override, nullptr},      /* 0x020C63E8 */
+    /* Thumb. co-op: SkirmishSetup's network-ready (event 8) handler; for the
+       Play-together direct route it opens the HostLobby from the briefing
+       (lb_coop_story.inc). Otherwise a pure tail call. */
+    {0x020C6E00u, 1u, coop_host_ready_override, nullptr},  /* 0x020C6E00 */
+    /* Thumb. co-op: the online PauseMenu's link listener; after a latched
+       co-op story win, declines the aborted exit on a link event and starts
+       the win teardown (lb_coop_story.inc). Otherwise a pure tail call. */
+    {0x020D65C0u, 1u, coop_pause_link_event_override, nullptr}, /* 0x020D65C0 */
+    /* Thumb. co-op: the PauseMenu Quit callback, also the result callback of
+       the briefing's alone/together question (lb_coop_story.inc); for any
+       other dialog a pure tail call. */
+    {0x020D6D18u, 1u, coop_quickdialog_cb_override, nullptr}, /* 0x020D6D18 */
     /* Thumb. A unit icon's UIMgrData record: a custom unit with icons of its
        own gets a lent record (docs/487); otherwise a pure tail call. */
     {kIconRecord, 1u, icon_record_override, nullptr},      /* 0x020D85F4 */
@@ -13830,6 +14607,9 @@ const NdsDispatchEntry kOverrideTable[] = {
        two keyboards, presses a typed key's own button in front of it; a pure
        tail call everywhere else. docs/396. */
     {kScreenUpdate, 1u, screen_update_override, nullptr},  /* 0x020E1BF4 */
+    /* Thumb. co-op: a screen open; from a Play-together lobby's leave it goes
+       back to the briefing (lb_coop_story.inc). Otherwise a pure tail call. */
+    {0x020E1FA0u, 1u, coop_screen_open_override, nullptr}, /* 0x020E1FA0 */
     /* Thumb. The widget rectangle test, answered for where the port drew the
        widget; a pure tail call unless lb_hud_hit_live(). docs/371. */
     {kWidgetRect, 1u, widget_rect_observer, nullptr},      /* 0x020EA1A4 */
@@ -13844,11 +14624,17 @@ const NdsDispatchEntry kOverrideTable[] = {
        its own faction; otherwise a pure tail call. docs/463. */
     {kFactionOfBp, 1u, produce_style_override, nullptr},   /* 0x020EAD18 */
     {kArmyTier, 1u, army_tier_override, nullptr},          /* 0x020EB21C */
+    /* Thumb. co-op: submit a command; in a co-op story the guest drops its own
+       team 0 commands (lb_coop_story.inc). Otherwise a pure tail call. */
+    {0x020EB910u, 1u, coop_submit_override, nullptr},      /* 0x020EB910 */
     /* GRADED, NOT PATCHED. docs/333. */
     /* ARM. The game's array append: pure tail call except from the map
        list's two sites. docs/429. */
     {kPtrAppend, 0u, ptr_append_override, nullptr},        /* 0x020EEEB0 */
     {kSplitArray, 0u, split_array_shadow, nullptr},        /* 0x020EF1E0 */
+    /* ARM. co-op diagnostic: the shared LCG draw; logs the AI and simulation
+       lanes in a window (LB_COOP_DRAWLOG); otherwise a pure tail call. */
+    {0x020F11F8u, 0u, coop_draw_override, nullptr},        /* 0x020F11F8 */
     /* ARM. Steady pacing: NitroMain's two clock reads count VBlanks; every
        other call runs the cartridge's clock. docs/351. */
     {kGetMs, 0u, get_ms_override, nullptr},                /* 0x020F2648 */
@@ -13866,11 +14652,25 @@ const NdsDispatchEntry kOverrideTable[] = {
     {kWhReset, 0u, vwh_reset_override, nullptr},           /* 0x020F4448 */
     {kWhFinalize, 0u, vwh_finalize_override, nullptr},     /* 0x020F4490 */
     {kWhEnd, 0u, vwh_end_override, nullptr},               /* 0x020F4598 */
+    /* Test aid: stock army choices at native seating; LB_TEST_ARMIES only. */
+    {0x020F512Cu, 0u, lb_texture_test_armies_override, nullptr}, /* 0x020F512C */
     /* ARM. A mod map's lobby id, translated to this machine's copy; docs/413. */
     {kLobbyPacket, 0u, lobby_packet_override, nullptr},    /* 0x020F5168 */
+    /* ARM. co-op: the native network reset; an ordinary Multiplayer start
+       clears an armed Play-together mission (lb_coop_story.inc). Otherwise
+       a pure tail call. */
+    {0x020F6520u, 0u, coop_net_reset_override, nullptr},   /* 0x020F6520 */
+    /* ARM. Co-op: the expanded heap's allocator and in-place resizer; online,
+       the heap's own zero-clear option is on (lb_coop_story.inc). Otherwise
+       a pure tail call. */
+    {0x020F9028u, 0u, coop_heap_alloc_override, nullptr},  /* 0x020F9028 */
+    {0x020F9058u, 0u, coop_heap_resize_override, nullptr}, /* 0x020F9058 */
+    {0x020F9B84u, 0u, lb_texture_native_alloc_override, nullptr}, /* 0x020F9B84 */
+    {0x020FA324u, 0u, lb_texture_sdk_override, nullptr}, /* 0x020FA324 */
     /* ARM. FX_Div: with Native Game Logic, the quotient computed here, not
        through the emulated divider (docs/479). Otherwise a pure tail call. */
     {kFxDiv, 0u, fxdiv_override, nullptr},                 /* 0x0210A6F4 */
+    {0x0210D1B0u, 0u, lb_texture_upload_override, nullptr}, /* 0x0210D1B0 */
     /* ARM. The file system's card read: native under Faster CPU (docs/484). */
     {kCardRead, 0u, card_read_override, nullptr},          /* 0x02117610 */
     /* ARM. The four WM calls the game makes past WH. docs/423. */
@@ -13972,7 +14772,25 @@ static_assert(kRosterBuild < kPassability && kPassability < kOccLayers && kOccLa
               kPosToCell < kAnimFactory && kAnimFactory < kRegistryFind &&             // docs/492
               kFeCard < kModelLoad && kModelLoad < kCreatureSprLoad &&
               kSprTeardown < kDrawIsUnit && kDrawIsUnit < kDrawIsModel && kDrawIsModel < kFpPost &&
-              kCommitBGs < kCreatureSprAnim && kCreatureSprAnim < kBg3Blank,
+              kCommitBGs < kCreatureSprAnim && kCreatureSprAnim < kBg3Blank &&
+              kEbpLoaded < 0x020029DCu && 0x020029DCu < kPosToCell &&          // co-op fork, four players
+              kSprSlotAlloc < 0x0202DE70u && 0x0202DE70u < 0x0202DE80u && 0x0202DE80u < kSprPageWrite &&
+              kSprPageWrite < 0x0202E3B4u && 0x0202E3B4u < kFeCard &&
+              kFeCard < 0x02031764u && 0x02031764u < 0x0203190Cu &&
+              0x0203190Cu < 0x02031CCCu && 0x02031CCCu < 0x020328C4u &&
+              0x020328C4u < 0x02034D84u && 0x02034D84u < kModelLoad &&
+              kRegisterMissions < 0x0204C210u && 0x0204C210u < kGfxTransfer &&
+              kImageXfer < 0x0204EB40u && 0x0204EB40u < kDragonBreath &&
+              kWhEnd < 0x020F512Cu && 0x020F512Cu < kLobbyPacket &&
+              kLobbyPacket < 0x020F9B84u && 0x020F9B84u < 0x020FA324u && 0x020FA324u < kFxDiv &&
+              kFxDiv < 0x0210D1B0u && 0x0210D1B0u < kCardRead &&
+              0x02073544u < 0x02075970u && 0x02075970u < 0x02075CECu &&
+              kResearchStep < 0x02075CECu && 0x02075CECu < 0x02075D40u && 0x02075D40u < 0x02075D94u && 0x02075D94u < kSpellStartup &&
+              0x020A16B4u < 0x020A223Cu && 0x020A223Cu < 0x020A2DF8u &&
+              0x020A6680u < 0x020A6FE8u && 0x020A6FE8u < 0x020A8630u &&
+              0x020C5444u < 0x020C5618u && 0x020C5618u < 0x020C63E8u &&
+              kAnimFactory < 0x0200D8A8u && 0x0200D8A8u < kRegistryFind &&
+              0x0202E3B4u < 0x0202E418u && 0x0202E418u < kFeCard,
               "kOverrideTable must be sorted ascending by address: "
               "runtime_arm.cpp lookup_in() binary-searches it, and an "
               "out-of-order entry silently hides other entries.");
@@ -14778,12 +15596,14 @@ SprExt g_sprext;
 static bool spr_ext_is_live(void) { return g_sprext.live; }
 CallWrap g_wrap_sprslot;
 uint32_t g_sprslot_kind = 0;
+uint32_t g_sprslot_army = 0, g_sprslot_hash = 0;   // co-op fork, four players: the request's army and name hash
 char g_sprslot_name[48] = {};
 
 static void spr_string(uint32_t str, char* out, size_t cap) {
     out[0] = 0;
-    const uint32_t p = guest_ptr(str) ? bus_read_u32(str + 8u) : 0u;
-    if (!guest_ptr(p)) return;
+    // The String is often on the stack, in DTCM (co-op fork; Sol batch 26).
+    const uint32_t p = check_in_ram(str) ? bus_read_u32(str + 8u) : 0u;
+    if (!check_in_ram(p)) return;
     size_t i = 0;
     for (; i + 1 < cap; ++i) {
         const char c = (char)bus_read_u8(p + (uint32_t)i);
@@ -14820,6 +15640,7 @@ static void spr_ext_reset(void) {
         for (uint32_t i = 0; i < 256u; ++i) bus_write_u32(kSprExt + 4u * i, 0u);
     }
     g_sprext = SprExt{};
+    coop_four_shared_reset();   // co-op fork, four players
 }
 // BR-0079 (docs/485): THE SHEET OBJECTS RAN OUT. NitroMain makes two unit
 // heaps once, at boot (FUN_02031ABC, 0x020F683C): [0x02151EB8] holds 45
@@ -14993,6 +15814,14 @@ void spr_slot_alloc_override(void) {
                 wrap_finish(w);
                 return;
             }
+            {   // co-op fork, four players: one building atlas per overflow army
+                const int shared = coop_four_shared_slot(g_sprslot_army, g_sprslot_kind, g_sprslot_hash);
+                if (shared >= 0) {
+                    g_cpu.R[0] = kSprExt + 4u * (uint32_t)shared;
+                    wrap_finish(w);
+                    return;
+                }
+            }
             if (g_sprext.n < kSprExtMax && spr_ext_go_live()) {
                 idx = g_sprext.n++;
                 std::snprintf(g_sprext.name[idx], sizeof g_sprext.name[idx], "%s", g_sprslot_name);
@@ -15001,6 +15830,8 @@ void spr_slot_alloc_override(void) {
                              "extension slot %d (docs/479)\n", g_sprslot_name, g_sprslot_kind, idx);
                 std::fflush(stderr);
             }
+            if (idx >= 0) coop_four_note_ext_sheet(g_sprslot_kind, idx);   // co-op fork, four players
+            if (idx >= 0) coop_four_note_shared(g_sprslot_army, g_sprslot_kind, g_sprslot_hash, idx);
             if (idx >= 0) g_cpu.R[0] = kSprExt + 4u * (uint32_t)idx;
         }
         wrap_finish(w);
@@ -15012,6 +15843,8 @@ void spr_slot_alloc_override(void) {
     }
     g_sprslot_kind = g_cpu.R[1];
     spr_string(g_cpu.R[2], g_sprslot_name, sizeof g_sprslot_name);
+    g_sprslot_hash = coop_four_name_hash(g_cpu.R[2]);   // co-op fork, four players (0 when off)
+    g_sprslot_army = bus_read_u32(g_cpu.R[13]);
     // Two stack arguments (the army, the per-army flag): carried below the
     // stack pointer the call is given.
     const uint32_t a5 = bus_read_u32(g_cpu.R[13]), a6 = bus_read_u32(g_cpu.R[13] + 4u);
@@ -15084,6 +15917,20 @@ void spr_teardown_override(void) {
             const uint32_t sheet = bus_read_u32(kSprExt + 4u * (uint32_t)i);
             bus_write_u32(kSprExt + 4u * (uint32_t)i, 0u);
             if (!guest_ptr(sheet) || bus_read_u32(mgr + 4u) != 0u) continue;
+            // Freeing unlinks the sheet from the loaded-sheet list (0x020F1564 on
+            // 0x02151EE0: head +4, next +4), which walks without an end test: a sheet
+            // no longer listed (freed already, e.g. through a native slot) would read
+            // off the end. Only a listed sheet is freed (four players' match end).
+            bool listed = false;
+            for (uint32_t n = bus_read_u32(0x02151EE0u + 4u), k = 0; guest_ptr(n) && k < 4096u;
+                 n = bus_read_u32(n + 4u), ++k)
+                if (n == sheet) { listed = true; break; }
+            if (!listed) {
+                std::fprintf(stderr, "[lb_sprpool] level teardown: extension slot %d's sheet %08X is "
+                             "not loaded any more; not freed again\n", i, sheet);
+                std::fflush(stderr);
+                continue;
+            }
             bus_write_u32(mgr + 4u, sheet);
             g_cpu.R[0] = mgr;
             g_cpu.R[1] = 0u;
@@ -15375,7 +16222,7 @@ extern "C" void lb_test_drive(void) {
     }
     if ((tick % 20u) == 0u) {
         if (FILE* f = std::fopen(file, "rb")) {
-            char line[256];
+            char line[1024];
             while (std::fgets(line, sizeof line, f)) {
                 std::string s(line);
                 while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
@@ -15438,7 +16285,7 @@ extern "C" void lb_test_drive(void) {
         if (std::sscanf(cmd.c_str(), "move %d %d%n", &q.x, &q.y, &used) == 2) {
             const char* p = cmd.c_str() + used;
             int s = 0, m = 0;
-            while (q.n < 16 && std::sscanf(p, "%d%n", &s, &m) == 1) {
+            while (q.n < 96 && std::sscanf(p, "%d%n", &s, &m) == 1) {
                 q.slot[q.n++] = s;
                 p += m;
             }
@@ -15526,8 +16373,10 @@ extern "C" void lb_test_drive(void) {
 // mounted loader (48 + n, three in all, docs/485); only while three hold every
 // army's mounted sheets. A unit left out is drawn its own way (its hero
 // sheets or its model, which the importer always writes too) and logged.
-// BR-0081: 12 at 0x02150BA0, 24 with the extension (model_rec_alloc_limit).
-int model_records_now() { return model_rec_alloc_limit(); }
+// BR-0081: 12 at 0x02150BA0, 24 with the extension. Co-op fork (Sol batch 36
+// Q2): the allocator gives out the extension's records whatever the pool
+// setting (model_alloc_override), so admission counts all of them too.
+int model_records_now() { return model_rec_count(); }
 constexpr int kMountedSlots = 3;                 // 48..50 (FUN_02035028)
 extern "C" int lb_cunits_model_src(int k);       /* lb_cunits.cpp */
 extern "C" int lb_cunits_model_drawn(int k);
@@ -15745,6 +16594,13 @@ void model_load_override(void) {
     void (*original)(void) = lb_dispatch_original(0, kModelLoad);
     HopCloak& c = g_hop_models;
     if (c.active) { hop_continue(c, original); return; }
+    if (mdiag_on()) {   // diagnostic (Sol batch 38 Q4): a new load, a fresh line budget
+        ++g_mdiag_load;
+        g_mdiag_lines = 0u;
+        if (mdiag_line())
+            std::fprintf(stderr, "[lb_modeldiag] load %u enter lr=%08X boot %u resets %u:%s\n", g_mdiag_load,
+                         g_cpu.R[14], g_boot_gen, g_mdiag_reset, mdiag_snapshot().c_str());
+    }
     c.n = 0;
     for (int i = 0; i < g_cud_n && c.n < 128; ++i)
         if (g_cud[i].kind == 1) {
@@ -18974,7 +19830,10 @@ static void field_dump_if_asked(void) {
 }
 
 extern "C" int lb_ai_spectate_active(void);   /* SG-0002, below */
+extern "C" int coop_story_apply_flags(void);  /* co-op: lb_coop_story.inc */
 static void apply_cheats(void) {
+    // Co-op story: both machines play with the host's frozen switches.
+    if (coop_story_apply_flags()) return;
     // Enabling must be STICKY, not one-shot. The first version wrote only when
     // the desired value changed, which looked right and failed in practice: the
     // flags block is re-initialised when a battle starts, so a cheat set at boot
@@ -22997,7 +23856,7 @@ static void teal_sprite_greys(bool want) {
 // g_cp_gen moves). Portraits, creatures and cards read the sprite banks.
 namespace {
 constexpr uint32_t kCpSpriteTab = 0x02127F38u, kCpBgTab = 0x02127DBCu, kCpMiniTab = 0x02127A68u;
-constexpr uint32_t kCpLobby = 0x0215B814u;   // lobby records, 3 x 0x2C; colour in +0x20 bits 2-4
+// The lobby records (3 x 0x2C at 0x0215B814, or the moved four: coop_four_lobby_rec); colour in +0x20 bits 2-4.
 constexpr uint32_t kCpSelf = 0x02158AE0u;    // this machine's lobby slot (u16)
 unsigned g_cp_boot = ~0u;
 bool g_cp_wrote_any = false;                 // something of ours went into a table or bank
@@ -23120,13 +23979,16 @@ void cp_resolve_host(int want[kCpColours]) {
         for (int c = 0; c < kCpColours; ++c) want[c] = g_cp_host_latch[c];
         return;
     }
+    // co-op fork: four players (player 4's colour too) while four is on, else three.
+    const uint32_t np = coop_four_on() ? 4u : 3u;
     uint32_t self = bus_read_u16(kCpSelf);
-    if (self >= 3u) self = 0u;
-    int col[3];
-    unsigned cand[3] = {}, shown[3] = {};
-    bool has[3] = {};
-    for (uint32_t s = 0; s < 3u; ++s) {
-        const uint32_t rec = kCpLobby + 0x2Cu * s;
+    if (self >= np) self = 0u;
+    int col[4] = {-1, -1, -1, -1};
+    unsigned cand[4] = {}, shown[4] = {};
+    bool has[4] = {};
+    for (uint32_t s = 0; s < np; ++s) {
+        const uint32_t rec = coop_four_lobby_rec((int)s);   // co-op fork: the moved records too
+        if (!rec) continue;
         const uint8_t b0 = bus_read_u8(rec);
         const bool present = s == self || (b0 >= 0x20u && b0 <= 0x7Eu);   // a name
         int c = present ? (int)((bus_read_u8(rec + 0x20u) >> 2) & 7u) : -1;
@@ -23138,12 +24000,17 @@ void cp_resolve_host(int want[kCpColours]) {
         has[s] = s == self ? lb_setting_custom_colour(&rgb) != 0 : lb_custompal_joiner_colour((int)s, &rgb) == 1;
         cand[s] = rgb & 0xFFFFFFu;
     }
-    const uint32_t order[3] = {self, self == 0u ? 1u : 0u, self == 2u ? 1u : 2u};
-    for (uint32_t s : order) {
+    uint32_t order[4];   // this machine first, then the others by slot
+    uint32_t no = 0;
+    order[no++] = self;
+    for (uint32_t s = 0; s < np; ++s)
+        if (s != self) order[no++] = s;
+    for (uint32_t k = 0; k < no; ++k) {
+        const uint32_t s = order[k];
         if (!has[s] || col[s] < 0 || want[col[s]] >= 0) continue;
-        unsigned others[3];
+        unsigned others[4];
         int n = 0;
-        for (uint32_t o = 0; o < 3u; ++o)
+        for (uint32_t o = 0; o < np; ++o)
             if (o != s && col[o] >= 0 && col[o] != col[s]) others[n++] = shown[o];
         unsigned got = 0;
         const int r = cp_separate(cand[s], others, n, &got);
@@ -24058,6 +24925,7 @@ void cpuo_prepare_setup(uint32_t setup, CpuoChain& c) {
     for (uint32_t i = 0; i < sizeof kName; ++i) bus_write_u8(text + i, (uint8_t)kName[i]);
     c.q[c.qn++] = {kStringAssign, {setup + 0xACu + 0xCu * idx, text, 0, 0}};
     g_cpuo.pending = true;
+    coop_cpu_note_setup(setup);   /* co-op: keep the match seed (lb_coop_cpu.inc) */
     g_cpuo.rule = rule;
     g_cpuo.slot = (int)idx;
     g_cpuo.id = id;
@@ -24210,6 +25078,7 @@ bool cpuo_turn_prepare(CpuoChain& c) {
         }
         std::fprintf(stderr, " computer mix %02X target %d\n", bus_read_u8(a + 0x5Cu), g_cpuo.target);
         std::fflush(stderr);
+        coop_cpu_census_dump(tick);   /* co-op: LB_COOP_ENTDUMP test aid (lb_coop_cpu.inc) */
     }
     // Its commands, as the offline net task takes every player's.
     static const bool nodrain = std::getenv("LB_CPU_ONLINE_NODRAIN") != nullptr;   // test aid
@@ -24237,8 +25106,9 @@ extern "C" int lb_cpu_online_live(void) {
 extern "C" int lb_cpu_online_lobby_humans(void) {
     if (lb_net_guest_state() <= 0) return 0;
     int n = 0;
-    for (uint32_t k = 0; k < 3u; ++k)
-        if (bus_read_u8(0x0215B814u + 0x2Cu * k + 0x21u) & 1u) ++n;
+    for (int k = 0; k < 4; ++k)   // co-op fork: the moved records with four players
+        if (const uint32_t rec = coop_four_lobby_rec(k))
+            if (bus_read_u8(rec + 0x21u) & 1u) ++n;
     return n;
 }
 
@@ -24254,6 +25124,8 @@ extern "C" int lb_cpu_online_seated(int* id, int* handle, int* army, int* colour
     return 1;
 }
 
+extern "C" void coop_ai_rng_match_seed(uint32_t setup);   /* co-op: lb_coop_cpu.inc */
+extern "C" void coop_four_teams_freeze(void);               /* co-op: lb_coop_four.inc */
 // FUN_0204586C (Thumb): the setup's local id. The multiplayer start's call
 // (lr 0x020F54AC) gets the computer's seat in front of it.
 extern "C" void cpuo_set_local_override(void) {
@@ -24266,6 +25138,8 @@ extern "C" void cpuo_set_local_override(void) {
         return;
     }
     if ((g_cpu.R[14] & ~1u) == kMpSetLocalFromStart) {
+        coop_ai_rng_match_seed(g_cpu.R[0]);   /* co-op fork: every versus start (lb_coop_cpu.inc) */
+        coop_four_teams_freeze();             /* co-op fork: the 2v2 pairing (lb_coop_four.inc) */
         cpuo_prepare_setup(g_cpu.R[0], c);
         if (c.qn > 0) {
             cpuo_begin(c, kCpuoSetLocal | 1u, 0x20u);
@@ -24278,8 +25152,10 @@ extern "C" void cpuo_set_local_override(void) {
 
 // FUN_0208AF38 (Thumb): the AI module's event handler. Stage 4 of an online
 // CreateGameEvent builds the seat's computer player in front of it.
+extern "C" void coop_story_note_ai_event(uint32_t ev);   /* co-op: lb_coop_story.inc */
 extern "C" void cpuo_ai_event_override(void) {
     void (*original)(void) = lb_dispatch_original(0, kCpuoAiEvent);
+    coop_story_note_ai_event(g_cpu.R[1]);   /* co-op: a diagnostic, story only */
     CpuoChain& c = g_cpuo_make;
     if (c.active) {
         if (g_cpu.R[13] != c.sp_call) { if (original) original(); return; }   // not ours
@@ -24299,6 +25175,7 @@ extern "C" void cpuo_ai_event_override(void) {
         g_cpuo.handle = bus_read_u8(c.got + 0x36u);
         g_cpuo.seated = true;
         g_cpuo.made = true;
+        coop_cpu_seat_created();   /* co-op: reseed the AI's random state (lb_coop_cpu.inc) */
         const uint32_t ais = bus_read_u32(0x0215697Cu);
         std::fprintf(stderr, "[lb_cpuonline] seat created on this machine: slot %d, player id %d, "
                      "team %d, army %s, colour %d, %s; AI %08X, %d in the list\n", g_cpuo.slot,
@@ -24343,6 +25220,10 @@ extern "C" void cpuo_ai_event_override(void) {
     if (original) original();
 }
 
+namespace { bool coop_story_turn_prepare(CpuoChain& c); }   /* co-op: lb_coop_story.inc */
+namespace { bool coop_four_teams_turn_prepare(CpuoChain& c); }   /* co-op: lb_coop_four.inc */
+namespace { bool coop_four_test_elim_prepare(CpuoChain& c); }    /* co-op: lb_coop_four.inc */
+
 // FUN_0208331C (ARM): one simulation turn released. The computer's script and
 // commands go in front of it.
 extern "C" void cpuo_turn_override(void) {
@@ -24354,7 +25235,10 @@ extern "C" void cpuo_turn_override(void) {
         cpuo_finish(c, original);
         return;
     }
-    if (g_cpuo.seated && cpuo_turn_prepare(c)) {
+    if ((g_cpuo.seated && cpuo_turn_prepare(c)) ||
+        (!g_cpuo.seated && coop_story_turn_prepare(c)) ||   /* co-op: the story's AIs */
+        (!g_cpuo.seated && coop_four_teams_turn_prepare(c)) ||   /* co-op: 2v2 alliances */
+        (!g_cpuo.seated && coop_four_test_elim_prepare(c))) {    /* co-op: a 2v2 test aid */
         cpuo_begin(c, kCpuoTurnRelease, 0x20u);
         cpuo_issue(c);
         return;
@@ -24968,31 +25852,53 @@ static void studs_win_tick(void) {
     lb_overlay_notice(note);
 }
 
+// Co-op fork (Sol batch 37 Q3): the team pool's own count ([[0x0215540C]+0xC]),
+// capped at 8. aiopp_team checks only the pointer, so a stale word past a
+// shorter story pool showed up as a garbage fourth team in these lines.
+static uint32_t match_team_count(void) {
+    const uint32_t world = bus_read_u32(0x0215540Cu);
+    if (!guest_ptr(world)) return 0u;
+    const uint32_t n = bus_read_u32(world + 0xCu);
+    return n > 8u ? 8u : n;
+}
+
 static void match_log_tick(void) {
     static bool in = false;
     static uint32_t frames = 0;
+    static uint32_t in_sim = 0;
+    static std::string teams;   // read while the match runs: at the end the simulation is gone
+    static std::string kind;    // the kind as it started: the session may be closed at the end
+    static std::string map_at_start;   // co-op fork: for the match log upload
     int cx = 0, cy = 0;
-    const bool now = lb_field_camera(&cx, &cy);
+    // Co-op fork (Sol batch 34 Q2): a match lasts as long as its simulation.
+    // The native teardown always zeroes the holder 0x021553D8 (0x02083360); the
+    // port's camera probe can outlive the view (after a ck1_4 win it never fell
+    // false, so no end line). A new simulation is a new match too.
+    const uint32_t sim = bus_read_u32(0x021553D8u);
+    const bool now = guest_ptr(sim) && (in ? sim == in_sim : lb_field_camera(&cx, &cy));
     char kb[200];
     if (now && !in) {
         in = true;
+        in_sim = sim;
         frames = 0;
         studs_win_begin();   // SG-0102
         const char* map = lb_level_map_name();
         const char* stem = lb_level_map_stem();
+        map_at_start = map ? map : "";
         // docs/479: and the two PC-limit settings in force, with where the
         // gameplay one came from (a replay's, the host's, or this machine's).
         const int played = lb_demo_play_native_logic();
         const int host = lb_rules_host_flags();
+        kind = match_kind_text(kb, sizeof kb);   // co-op fork: kept for the end line
         std::fprintf(stderr, "[lb_match] start: %s; map \"%s\" (%s); native game logic %s (%s); larger sprite pool %s\n",
-                     match_kind_text(kb, sizeof kb), map ? map : "?", stem ? stem : "?",
+                     kind.c_str(), map ? map : "?", stem ? stem : "?",
                      native_logic_effective() ? "on" : "off",
                      played >= 0 ? "the replay's" : host >= 0 ? "the host's" : "this machine's",
                      lb_setting_big_sprite_pool() ? "on" : "off");
         // BR-0067: the interface sounds' owner tests compare a team's id byte
         // (+0x14) with the local player's (session +100 -> FUN_02088144).
         std::string ids;
-        for (uint32_t h = 0; h < 4u; ++h) {
+        for (uint32_t h = 0, n = match_team_count(); h < n; ++h) {
             const uint32_t t = aiopp_team(h);
             if (t) ids += " team " + std::to_string(h) + " id " + std::to_string(bus_read_u8(t + 0x14u)) + ";";
         }
@@ -25002,19 +25908,22 @@ static void match_log_tick(void) {
     }
     if (!now && in) {
         in = false;
-        std::string teams;
-        for (uint32_t h = 0; h < 4u; ++h) {
-            const uint32_t t = aiopp_team(h);
-            if (!t) continue;
-            teams += " team " + std::to_string(h) + (bus_read_u32(t + 0x9Cu) ? " defeated;" : " standing;");
-        }
-        std::fprintf(stderr, "[lb_match] end after %us: %s;%s\n", frames / 60u, match_kind_text(kb, sizeof kb),
+        std::fprintf(stderr, "[lb_match] end after %us: %s;%s\n", frames / 60u, kind.c_str(),
                      teams.c_str());
         std::fflush(stderr);
+        // co-op fork: an online match's log, to the lobby server when the player allows it.
+        if (kind.rfind("online match", 0) == 0) lb_matchlog_send(kind.find("hosting") != std::string::npos, map_at_start.c_str());
         return;
     }
     if (!in) return;
     ++frames;
+    teams.clear();
+    for (uint32_t h = 0, n = match_team_count(); h < n; ++h) {
+        const uint32_t t = aiopp_team(h);
+        if (!t) continue;
+        const uint32_t r = bus_read_u32(t + 0x9Cu);   // 0 none yet, else the native result (+0x9C)
+        teams += " team " + std::to_string(h) + (r ? " result " + std::to_string(r) + ";" : " standing;");
+    }
     studs_win_tick();   // SG-0102
     // The pool is seated during the load: check a second in, then every 10 s
     // (units of a kind first trained later are covered then).
@@ -26135,6 +27044,7 @@ extern "C" void lb_patches_on_vblank(void) {
     lb_teams_portrait_tick();   // docs/390: the Custom/Random portrait records
     lb_cunits_tick();           // docs/448: register the appended blueprints
     teal_tick();                // docs/412: teal's bounds and clamp
+    coop_four_tick();           // co-op fork: four players in versus (LB_FOUR; lb_coop_four.inc)
     spr_pool_watch();           // BR-0079/BR-0049 (docs/485): sheet heap low-water log
     drawer_anim_tick();         // BR-0030: a drawer sliding, for lb_hud.cpp
     opponent_open_portrait_tick();   // docs/393: and the opening choice's
@@ -26478,6 +27388,7 @@ extern "C" void lsw2_register_dispatch_overrides(const char* rom_sha1) {
     const char* skip = std::getenv("LB_SKIP_OVERRIDES");
     for (unsigned i = 0; i < kOverrideCount; ++i) {
         const uint32_t a = kOverrideTable[i].addr;
+        if (!lb_texture_register_hook(a)) continue; // no disabled texture dispatch cost
         if (!grading && (a == kRegistryFind || a == kDivMod ||
                          a == kSplitArray || a == kListFind ||
                          a == kU16IsSet || a == kFAdd || a == kFMul ||
@@ -26683,3 +27594,14 @@ extern "C" int lb_portrait_team_rgba(int bp, int colour, unsigned int px[576]) {
         }
     return changed;
 }
+
+// co-op project: the online computer player's starting army.
+#include "lb_coop_cpu.inc"
+// co-op project: a story mission inside the online session (step 3).
+#include "lb_coop_story.inc"
+// co-op project: the per-tick world checksum.
+#include "lb_coop_hash.inc"
+
+#include "lb_coop_four.inc"
+// co-op fork: the battle HUD's numbers (read-only).
+#include "lb_coop_hud.inc"

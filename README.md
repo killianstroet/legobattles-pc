@@ -1,3 +1,36 @@
+# LEGO Battles — PC port, co-op fork
+
+**This is an unofficial fork of [AgitationSkeleton/legobattles-pc](https://github.com/AgitationSkeleton/legobattles-pc).**
+All credit for the port itself (the recompilation, the runner, the enhanced
+presentation, the online lobby) goes to that project and its contributors.
+This fork adds, on top of it:
+
+- **Campaign co-op:** two players play the story missions together, through
+  the game's own Story screens, with each player's own save and progress.
+- **Up to four players in versus,** including 2v2 teams.
+- **A PC-style battle HUD:** bricks, units and players on screen, a minimap in
+  the main window, the selection's commands, build / train / ability panels
+  with costs, the training queue and the mission objectives, so the second
+  screen can stay off.
+- **Shortcuts:** Attack, Retire, Unload (ships sail to the nearest shore first)
+  and **Chop trees** (C): selected units clear the forest around them.
+- **Builders repair damaged buildings by themselves** (an option).
+- **Cutscenes play full-window** with a Skip button.
+- **A clearer settings menu:** five categories with a short description under
+  every setting.
+- **Art replacements:** files in `mods/files/` replace the cartridge's art
+  (sprites and 3D models), with tools to make them (`tools/lb_art_pack.py`,
+  `tools/lb_model_pack.py`).
+- An editable swear filter word list, window modes (borderless, full screen),
+  and more; see `COOP-DEV.md` and `docs/coop/`.
+
+The online features use the original project's public lobby servers. An own
+lobby server (`services/coop-lobby`, optional) can be set with
+`-DLB_OWN_LOBBY=...` or `LB_COOP_LOBBY_HOST`; it adds an auto-updater and match
+log upload. Everything else below is the original project's README.
+
+---
+
 # LEGO Battles — PC port
 
 A native Windows port of **LEGO Battles** (Nintendo DS, 2009, Warner Bros. /
@@ -21,7 +54,7 @@ multiplayer); Ctrl+R restarts the game from its title. Settings are saved
 beside the executable.
 
 **Keys:** the mouse is the stylus; arrows or W/A/S/D move the camera and the
-wheel zooms; Space or right-click deselects; Z/X/C/V are A/B/X/Y, Q/E are L/R,
+wheel zooms; Space or right-click deselects; Z/X/G/V are A/B/X/Y (C chops trees), Q/E are L/R,
 Enter is Start and Backspace Select (all rebindable). On the profile-name and
 cheat-code screens, just type.
 

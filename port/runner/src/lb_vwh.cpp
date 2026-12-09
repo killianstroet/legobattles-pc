@@ -60,6 +60,11 @@ extern "C" {
 extern "C" bool lb_vwh_override_return(void);      /* lb_patches.cpp */
 extern "C" void nds_local_wireless_pump(void);      /* wifi_net.cpp, stanza -423 */
 extern "C" int lb_setting_fast_link(void);          /* lb_overlay.cpp */
+extern "C" int coop_story_loading_lockstep(void);   /* co-op: lb_coop_story.inc */
+extern "C" int lb_lobby_seats(void);                  /* co-op: lb_coop_four.inc */
+extern "C" void lb_overlay_notice(const char* text);   /* lb_overlay.cpp */
+extern "C" void lb_coop_partner_left(void);         /* co-op: lb_coop_story.inc, the finish */
+extern "C" uint32_t coop_four_connected(uint32_t bits);   /* co-op: lb_coop_four.inc */
 
 namespace {
 
@@ -91,22 +96,35 @@ constexpr uint32_t kGgid = 0x00800320u;
 enum { kStop = 0, kIdle = 1, kScanning = 2, kBusy = 3, kDataSharing = 5,
        kMeasured = 7, kConnectFail = 8, kError = 9 };
 
-constexpr int kStations = 3;
+constexpr int kStations = 4;   // co-op fork: four players (was 3)
 constexpr int kBlock = 0x8C;
 
 // ---- the session -----------------------------------------------------------
-constexpr uint32_t kMagic = 0x3156424Cu;   // "LBV1"
+// Co-op fork, four players: 'LBV2' (kStations 4 changes the datasets' layout,
+// so an LBV1 peer's packets are refused rather than misread).
+constexpr uint32_t kMagic = 0x3256424Cu;   // "LBV2"
 enum Kind : uint8_t { kBeacon = 1, kConnect = 2, kAccept = 3, kRefuse = 4,
                       kBlocks = 5, kDatasets = 6, kBye = 7 };
 constexpr int kRing = 256;                 // host slots kept, a power of two
 constexpr int kMaxL = 30;
 constexpr int kJoinLead = 40;              // datasets between ACCEPT and sharing
 constexpr int kStallKick = 900;            // host steps waiting on one member
+// Co-op fork (Sol batch 35 Q5): a client whose steps keep waiting this long
+// with no dataset, while the host is still heard (its keep-alives refresh
+// "heard"), leaves as on silence. Longer than the host's own kick of a stalled
+// member (kStallKick), so a stuck third player is dropped by the host first.
+// Only time between waiting steps under 1 s counts: a client that is not
+// stepping (loading) does not run it down.
+constexpr unsigned long long kClientStallMs = 45000ull;
 // BR-0031/32: 20 s, not 10. A relayed link that drops takes up to 6 s to be
 // noticed (lb_relay.cpp kDeadMs) and a few more to reopen; the relay holds
 // the room 15 s. Resends cover what was lost meanwhile.
 constexpr unsigned long long kSilentMs = 20000ull;
 constexpr size_t kDatagramBudget = 1100;
+// Co-op fork: a refusal's reason (the optional byte after the origin) and the
+// notice it leaves for the frame tick (Sol batch 34 Q1).
+constexpr uint8_t kRefuseStoryFull = 1;
+bool g_full_heard = false;                   // under g_mu
 
 struct Block {
     uint8_t len = 0;
@@ -173,6 +191,7 @@ struct Session {
     std::deque<Outgoing<Dataset>> committed;
     int waiting = 0;
     bool entry_open = true;
+    int seats = kStations;          // co-op fork: players admitted, host included (lb_lobby_seats)
     uint8_t info[16] = {};
     uint16_t tgid = 0;
     unsigned long long last_beacon = 0, last_step = 0, last_datasets = 0;
@@ -186,6 +205,7 @@ struct Session {
     int rtt_ms = -1;
     unsigned waited_seen = 0, window_steps = 0, window_base = 0;
     bool window_short = false;      // the previous window waited too
+    unsigned long long stall_ms = 0, stall_last = 0;   // co-op fork: waiting with no dataset
     int L0 = 0;
     // Scanning.
     bool scanning = false;
@@ -393,12 +413,23 @@ void host_send_datasets() {
     g_s->last_datasets = t;
 }
 
+// Co-op fork: every seat this lobby takes is filled (a story co-op lobby has
+// two: Sol batch 34 Q4). The beacon then says closed and a scanning console
+// takes the lobby off its Join list (write_host_entry, Sol batch 35 Q1); a
+// connect that races it is refused with a reason.
+bool seats_full() {
+    int n = 1;
+    for (int a = 1; a < kStations; ++a)
+        if (member(a)) ++n;
+    return n >= g_s->seats;
+}
+
 void host_beacon() {
     const unsigned long long t = now_ms();
     if (t - g_s->last_beacon < 200ull) return;
     g_s->last_beacon = t;
     std::vector<uint8_t> d = head(kBeacon);
-    d.push_back(g_s->entry_open ? 1 : 0);
+    d.push_back(g_s->entry_open && !seats_full() ? 1 : 0);
     d.push_back(g_s->members);
     d.insert(d.end(), g_s->info, g_s->info + 16);
     put16(d, g_s->tgid);
@@ -410,6 +441,7 @@ void host_drop(int a, const char* why) {
     g_s->members &= (uint8_t)~(1u << a);
     g_s->m[a] = Member{};
     log_line("host: AID %d %s", a, why);
+    lb_coop_partner_left();   // co-op: a partner leaving after the win finishes too
 }
 
 void host_receive(Kind k, uint32_t from, const uint8_t* p, int n) {
@@ -420,11 +452,15 @@ void host_receive(Kind k, uint32_t from, const uint8_t* p, int n) {
         if (get32(p) != g_s->origin) return;
         const uint32_t t0 = get32(p + 4);
         if (aid < 0 && g_s->entry_open)
-            for (int a = 1; a < kStations && aid < 0; ++a)
+            for (int a = 1; a < kStations && a < g_s->seats && aid < 0; ++a)   // co-op fork: story = 2
                 if (!member(a)) aid = a;
         if (aid < 0) {
             std::vector<uint8_t> d = head(kRefuse);
             put32(d, from);
+            // co-op fork (Sol batch 34 Q1): an optional reason byte, 1 = a story
+            // co-op lobby that already has its two players. Older receivers read
+            // only the first four bytes.
+            if (g_s->entry_open && g_s->seats == 2 && seats_full()) d.push_back(kRefuseStoryFull);
             post(std::move(d));
             return;
         }
@@ -551,7 +587,10 @@ void client_receive(Kind k, uint32_t from, const uint8_t* p, int n) {
         g_s->connecting = false;
         g_s->on = false;
         set_state(kConnectFail);
-        log_line("client: the host refused (full or closed)");
+        const bool story_full = n >= 5 && p[4] == kRefuseStoryFull;
+        log_line("client: the host refused (%s)", story_full ? "a story co-op lobby with its two players"
+                                                             : "full or closed");
+        if (story_full) g_full_heard = true;
         return;
     }
     if (k == kDatasets && !g_s->connecting) {
@@ -592,6 +631,7 @@ void client_receive(Kind k, uint32_t from, const uint8_t* p, int n) {
     }
     if (k == kBye) {
         log_line("client: the host left");
+        lb_coop_partner_left();   // co-op: a partner leaving after the win finishes too
         g_s->on = false;
         set_state(kError);   // the game's own link-lost path (net task, state 9)
     }
@@ -626,6 +666,24 @@ void write_host_entry(const Seen& s) {
     uint8_t bss[0xC0] = {};
     uint8_t id[6];
     bssid_of(s.id, id);
+    // Co-op fork (Sol batch 35 Q1): the stock scan filter drops a closed
+    // lobby (020F35E8: attribute & 3 must be 1) before it reaches this
+    // table, and the Join list never reads the attribute again. So a closed
+    // (full) lobby is not written, and an entry it already has is freed;
+    // the Join row then ages out on its own timestamp.
+    if (!s.open) {
+        for (int e = 0; e < kHostEntries; ++e) {
+            const uint32_t base = kHostTable + (uint32_t)(e * kHostEntry);
+            if (!bus_read_u8(base + 0xC1u)) continue;
+            bool same = true;
+            for (int i = 0; i < 6; ++i) same &= bus_read_u8(base + 4u + (uint32_t)i) == id[i];
+            if (same) {
+                bus_write_u8(base + 0xC0u, 0u);
+                bus_write_u8(base + 0xC1u, 0u);
+            }
+        }
+        return;
+    }
     bss[0] = 0x60;                                   // length, in u16 words
     std::memcpy(bss + 4, id, 6);                     // bssid
     bss[0x32] = 200;                                 // beacon period
@@ -663,7 +721,20 @@ void write_host_entry(const Seen& s) {
 }
 
 // ---- receiving -------------------------------------------------------------
+// Co-op fork: an older build's lobby (LBV1: v5 and before, three stations) heard
+// while scanning. Its packets stay refused; the player is told why, from the
+// frame tick (lb_vwh_tick), at most once every 30 s.
+constexpr uint32_t kMagicV1 = 0x3156424Cu;   // "LBV1"
+bool g_old_heard = false;                    // under g_mu
+unsigned long long g_old_told = 0;           // under g_mu
+
 void dispatch(const uint8_t* d, int n) {
+    if (n >= 9 && get32(d) == kMagicV1 && d[4] == kBeacon && g_s->scanning &&
+        get32(d + 5) != g_s->origin) {
+        ++g_rx_bad;
+        g_old_heard = true;
+        return;
+    }
     if (n < 9 || get32(d) != kMagic || d[4] >= 8) {
         ++g_rx_bad;
         return;
@@ -826,18 +897,58 @@ extern "C" void lb_vwh_incoming(const unsigned char* buf, int len, unsigned int 
 // Once a frame, from the vblank (lb_patches.cpp).
 extern "C" void lb_vwh_tick(void) {
     if (!vwh_on()) return;
-    bool live;
+    bool live, tell_full = false;
     {
         std::lock_guard<std::mutex> lk(g_mu);
         live = g_s->on || g_s->scanning || !g_in_delayed.empty() || !g_out.empty();
+        tell_full = g_full_heard;   // co-op fork: drained even once the session is gone
+        g_full_heard = false;
     }
+    if (tell_full)
+        lb_overlay_notice("This lobby is full: campaign co-op is for two players.");
     if (!live) return;
     nds_local_wireless_pump();
+    bool tell_old = false;
     {
         std::lock_guard<std::mutex> lk(g_mu);
         tick_locked();
+        if (g_old_heard) {
+            g_old_heard = false;
+            const unsigned long long t = now_ms();
+            if (!g_old_told || t - g_old_told >= 30000ull) {
+                g_old_told = t;
+                tell_old = true;
+            }
+        }
+    }
+    if (tell_old) {
+        log_line("scan: a lobby from an older version (LBV1) is in range; not joinable");
+        lb_overlay_notice("This lobby runs an older version of the game (v5 or earlier), "
+                          "so it can't be joined. Everyone needs v6 to play together.");
     }
     nds_local_wireless_pump();
+}
+
+// Co-op fork: the players connected to the lobby this PC hosts, besides itself
+// (-1 when not hosting). The story Start guard (lb_coop_story.inc) reads it.
+extern "C" int lb_vwh_remote_members(void) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (!g_s->on || !g_s->host) return -1;
+    int n = 0;
+    for (int a = 1; a < kStations; ++a)
+        if (member(a)) ++n;
+    return n;
+}
+
+// Co-op fork (the HUD's player list): the round trip in ms to station `aid`, as
+// this PC knows it: the host has each joiner's (they report it), a joiner its
+// own to the host. 0 for this PC itself, -1 unknown or not connected.
+extern "C" int lb_vwh_ping(int aid) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (!g_s->on || aid < 0 || aid >= kStations) return -1;
+    if (aid == g_s->aid) return 0;
+    if (g_s->host) return member(aid) ? g_s->m[aid].rtt_ms : -1;
+    return aid == 0 ? g_s->rtt_ms : -1;
 }
 
 extern "C" int lb_vwh_status(char* out, int cap) {
@@ -893,7 +1004,9 @@ extern "C" void vwh_parent_connect_override(void) {      // WH_ParentConnect(mod
         g_s->host = true;
         g_s->host_id = g_s->origin;
         g_s->tgid = (uint16_t)g_cpu.R[1];
-        log_line("host: data sharing as session %08X", g_s->origin);
+        const int seats = lb_lobby_seats();   // co-op fork: a story co-op lobby takes one partner
+        g_s->seats = seats >= 2 && seats <= kStations ? seats : kStations;
+        log_line("host: data sharing as session %08X, %d players", g_s->origin, g_s->seats);
     }
     set_state(kDataSharing);
     g_cpu.R[0] = 1u;
@@ -962,6 +1075,48 @@ extern "C" void vwh_step_override(void) {                // WH_StepDS(send)
     if (!vwh_on()) return tail(kStep);
     const uint32_t send = g_cpu.R[0];
     nds_local_wireless_pump();
+    // CO-OP LOADING IN LOCKSTEP (lb_coop_story.inc, coop_story_loading_lockstep):
+    // while a co-op story loads, wait here for this step's dataset -- still
+    // receiving, acknowledging and resending -- so every loading frame consumes
+    // exactly one dataset on every machine. Capped at 10 s; the step then goes
+    // on as before (and the log says so, because loading can then diverge).
+    if (coop_story_loading_lockstep()) {
+        const unsigned long long t0 = now_ms();
+        bool waited = false;
+        for (;;) {
+            bool ready = true;
+            {
+                std::lock_guard<std::mutex> lk(g_mu);
+                tick_locked();
+                if (g_s->on && !g_s->connecting && state() == kDataSharing) {
+                    if (g_s->host) {
+                        ready = host_ready(g_s->cursor);
+                    } else {
+                        ready = false;
+                        for (const Dataset& q : g_s->inbox) ready |= q.index == g_s->cursor;
+                    }
+                }
+            }
+            if (ready) break;
+            waited = true;
+            if (now_ms() - t0 >= 10000ull) {
+                log_line("co-op loading: no dataset for 10 s; this step goes on without one "
+                         "(loading may now end on a different turn on each machine)");
+                break;
+            }
+            SDL_Delay(1);
+            nds_local_wireless_pump();
+        }
+        if (waited) {
+            static unsigned n = 0;
+            static unsigned long long total = 0;
+            ++n;
+            total += now_ms() - t0;
+            if (n <= 3u || (n % 50u) == 0u)
+                log_line("co-op loading: a step waited %llu ms for its dataset (%u waits, %llu ms in all)",
+                         now_ms() - t0, n, total);
+        }
+    }
     uint32_t ok = 0u;
     {
         std::lock_guard<std::mutex> lk(g_mu);
@@ -996,7 +1151,14 @@ extern "C" void vwh_step_override(void) {                // WH_StepDS(send)
             for (int i = 0; i < kBlock; ++i) raw[i] = bus_read_u8(send + (uint32_t)i);
             Dataset ds;
             bool have = false;
-            if (g_s->host) {
+            // Test aid (co-op fork, Sol batch 35 Q5): LB_TEST_HOST_STALL=N makes
+            // a host stop committing at dataset N while its keep-alives go on.
+            static const int test_stall = env_int("LB_TEST_HOST_STALL", 0);
+            if (g_s->host && test_stall > 0 && g_s->cursor >= (uint32_t)test_stall) {
+                static bool said = false;
+                if (!said) log_line("host: LB_TEST_HOST_STALL: no dataset past %u", g_s->cursor);
+                said = true;
+            } else if (g_s->host) {
                 if (host_ready(g_s->cursor)) {
                     ds = host_commit(g_s->cursor, trim(raw));
                     have = true;
@@ -1056,9 +1218,24 @@ extern "C" void vwh_step_override(void) {                // WH_StepDS(send)
                 ok = 1u;
                 if (g_s->host) host_send_datasets();
                 else client_send_blocks(false);
+                g_s->stall_ms = 0;
+                g_s->stall_last = 0;
             } else {
                 ++g_s->waits;
                 bus_write_u32(kCtxError, 5u);   // NO_DATASET, as WH sets it
+                if (!g_s->host) {
+                    if (g_s->stall_last && t - g_s->stall_last < 1000ull) g_s->stall_ms += t - g_s->stall_last;
+                    g_s->stall_last = t;
+                    if (g_s->stall_ms >= kClientStallMs) {
+                        char tr[200];
+                        traffic(tr, sizeof tr);
+                        log_line("client: no new dataset for %llu s of waiting steps while the host is "
+                                 "still heard (cursor %u, inbox %u); leaving (%s)", g_s->stall_ms / 1000ull,
+                                 g_s->cursor, (unsigned)g_s->inbox.size(), tr);
+                        g_s->on = false;
+                        set_state(kError);   // the same link-lost path as silence
+                    }
+                }
             }
         }
     }
@@ -1117,6 +1294,7 @@ extern "C" void wm_connected_override(void) {
         // FUN_020BA65C) counts these bits against the clients in records
         // 1-2, so a host bit 0 here made the count one too many.
         if (g_s->on && !g_s->connecting) r = g_s->host ? (g_s->members & ~1u) & 0xFFu : 1u;
+        if (g_s->host) r = coop_four_connected(r);   // co-op fork, four players (lb_coop_four.inc)
     }
     g_cpu.R[0] = r;
     lb_vwh_override_return();

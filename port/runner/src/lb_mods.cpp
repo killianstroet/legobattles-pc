@@ -792,7 +792,39 @@ bool lb_mods_blueprint_own(std::vector<uint8_t>* out) {
 // Called with the player's cartridge before it reaches the emulator (main.cpp,
 // apply_hooks.py docs/391). Adds the mods folder's maps; leaves the image
 // untouched when there are none. Returns the number of maps added.
+// co-op fork (2026-12-09): the cutscenes' ROM ranges (start, end), filled by
+// mods_build; lb_movie_rom_at says whether a cartridge address lies in one.
+static std::vector<std::pair<uint32_t, uint32_t>> g_movie_ranges;
+extern "C" int lb_movie_rom_at(uint32_t addr) {
+    for (const auto& r : g_movie_ranges)
+        if (addr >= r.first && addr < r.second) return 1;
+    return 0;
+}
 static int mods_build(std::vector<uint8_t>* rom_p);
+
+// co-op fork (2026-12-08): ART REPLACEMENTS. A file at
+// <exe dir>/mods/files/<path inside the cartridge>, e.g.
+// mods/files/Sprites/k_hrm_w0.NCBR, is used instead of the cartridge's own:
+// its FAT entry is pointed at a copy appended after the image, like the
+// language files below. Only art: sprite, palette, cell and animation sheets
+// and 3D models and textures (.NCBR .NCGR .NCLR .NCER .NANR .nsbmd .nsbtx
+// .nsbca .nsbtp .nsbta .nsbma), so nothing the simulation reads can differ
+// between two PCs. The files are the game's own formats
+// (tools/lb_art_pack.py makes them from edited art). LB_NO_ART_MODS=1 leaves
+// them out.
+namespace {
+struct ArtRepl { int id; std::string path; std::vector<uint8_t> data; };
+bool art_ext(const std::string& path) {
+    static const char* const kExt[] = {".ncbr", ".ncgr", ".nclr", ".ncer", ".nanr", ".nsbmd",
+                                       ".nsbtx", ".nsbca", ".nsbtp", ".nsbta", ".nsbma"};
+    const size_t dot = path.find_last_of('.');
+    if (dot == std::string::npos) return false;
+    for (const char* e : kExt)
+        if (ci_eq(path.substr(dot), e)) return true;
+    return false;
+}
+}  // namespace
+extern "C" unsigned coop_four_score_layout(unsigned char* f, unsigned len, unsigned room);   // lb_coop_four.inc
 extern "C" int lb_mods_build(std::vector<uint8_t>* rom_p) {
     const int n = mods_build(rom_p);
     lb_xdelta_selftest_if_asked();   // docs/474: LB_XDELTA_SELFTEST, once
@@ -802,6 +834,27 @@ static int mods_build(std::vector<uint8_t>* rom_p) {
     std::vector<uint8_t>& rom = *rom_p;
     g_maps.clear();
     if (rom.size() < 0x200) return 0;
+    {   // co-op fork (2026-12-09): the ROM ranges of Movies/*.mods, for the
+        // cutscene detection (lb_patches.cpp, lb_movie_playing). Read before
+        // anything is appended or moved; the movies themselves never are.
+        const uint32_t fo0 = rd32(&rom[0x40]), fs0 = rd32(&rom[0x44]);
+        const uint32_t ao0 = rd32(&rom[0x48]), as0 = rd32(&rom[0x4C]);
+        Nitro mv;
+        g_movie_ranges.clear();
+        if ((uint64_t)fo0 + fs0 <= rom.size() && (uint64_t)ao0 + as0 <= rom.size() &&
+            mv.parse(&rom[fo0], fs0, &rom[ao0], as0) && !mv.dirs.empty()) {
+            for (const Entry& e : mv.dirs[0].entries) {
+                if (!e.dir || !ci_eq(e.name, "Movies") || e.sub < 0 || e.sub >= (int)mv.dirs.size()) continue;
+                int id = mv.dirs[(size_t)e.sub].first;
+                for (const Entry& f : mv.dirs[(size_t)e.sub].entries) {
+                    if (f.dir) continue;
+                    if ((size_t)id < mv.fat.size()) g_movie_ranges.push_back(mv.fat[(size_t)id]);
+                    ++id;
+                }
+            }
+        }
+        std::fprintf(stderr, "[lb_movie] %d movie files in the cartridge\n", (int)g_movie_ranges.size());
+    }
     // LB_NOMODS=1: the cartridge as it is, whatever the folder holds (tests,
     // and the exactness gate, which is defined without mods).
     if (std::getenv("LB_NOMODS")) {
@@ -813,7 +866,49 @@ static int mods_build(std::vector<uint8_t>* rom_p) {
     if ((uint64_t)fo + fs_n > rom.size() || (uint64_t)ao + as_n > rom.size()) return 0;
     Nitro fs;
     if (!fs.parse(&rom[fo], fs_n, &rom[ao], as_n)) return 0;
+    {   // co-op fork (Sol batch 35 Q2): the pause ScoreScreen's fourth row, in place
+        const int id = fs.find("UI/Game/ScoreScreen.bin");
+        if (id >= 0 && (size_t)id < fs.fat.size()) {
+            const uint32_t st = fs.fat[(size_t)id].first, en = fs.fat[(size_t)id].second;
+            uint32_t next = 0xFFFFFFFFu;   // whatever the image has next: a file or a table
+            for (const auto& se : fs.fat)
+                if (se.first > st && se.first < next) next = se.first;
+            if (fo > st && fo < next) next = fo;
+            if (ao > st && ao < next) next = ao;
+            if (en > st && next != 0xFFFFFFFFu && next <= rom.size()) {
+                const unsigned n = coop_four_score_layout(&rom[st], en - st, next - st);
+                if (n) {
+                    fs.fat[(size_t)id].second = st + n;
+                    wr32(&rom[ao + 8u * (uint32_t)id + 4u], st + n);
+                    std::fprintf(stderr, "[lb_mods] UI/Game/ScoreScreen.bin: a fourth score row (%u bytes)\n", n);
+                }
+            }
+        }
+    }
     scan(rom, fs);
+    // co-op fork: art replacements from mods/files (above).
+    std::vector<ArtRepl> art;
+    if (!std::getenv("LB_NO_ART_MODS")) {
+        std::error_code ec;
+        const std::filesystem::path base = std::filesystem::path(exe_dir()) / "mods" / "files";
+        if (std::filesystem::is_directory(base, ec)) {
+            for (auto it = std::filesystem::recursive_directory_iterator(base, ec);
+                 !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+                if (!it->is_regular_file(ec)) continue;
+                const std::string rel = std::filesystem::relative(it->path(), base, ec).generic_string();
+                if (ec || !art_ext(rel)) continue;
+                const int id = fs.find(rel);
+                if (id < 0 || (size_t)id >= fs.fat.size()) {
+                    std::fprintf(stderr, "[lb_mods] art: %s is not a file of the cartridge, skipped\n", rel.c_str());
+                    continue;
+                }
+                std::ifstream in(it->path(), std::ios::binary);
+                std::vector<uint8_t> d((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                if (d.empty() || d.size() > (16u << 20)) continue;
+                art.push_back(ArtRepl{id, rel, std::move(d)});
+            }
+        }
+    }
     // docs/448: custom units append records to BP/Entities.ebp and add their
     // sheets, cards and models in new "cu" directories (lb_cunits.cpp).
     std::vector<CuFile> cu_files;
@@ -835,7 +930,7 @@ static int mods_build(std::vector<uint8_t>* rom_p) {
             cu = comp_unwrap(&e) && lb_cunits_prepare(e, reader, &cu_files, &cu_names);
         }
     }
-    if (g_maps.empty() && !cu) {
+    if (g_maps.empty() && !cu && art.empty()) {
         std::fprintf(stderr, "[lb_mods] %s: no mod maps\n", g_status.c_str());
         std::fflush(stderr);
         return 0;
@@ -966,6 +1061,11 @@ static int mods_build(std::vector<uint8_t>* rom_p) {
                 fs.fat.push_back(place(f.data));
             }
         }
+    }
+    // co-op fork: the art replacements' copies.
+    for (const ArtRepl& r : art) {
+        fs.fat[(size_t)r.id] = place(r.data);
+        std::fprintf(stderr, "[lb_mods] art: %s replaced (%zu bytes)\n", r.path.c_str(), r.data.size());
     }
     for (size_t k = 0; k < n; ++k) {
         g_maps[k].name_id = first_new + map_first_string + 2u * (uint32_t)k;

@@ -1,0 +1,45 @@
+[
+  {
+    "op": "backend"
+  },
+  {
+    "op": "end",
+    "tag": "end1"
+  },
+  {
+    "op": "score",
+    "tag": "score1"
+  },
+  {
+    "op": "tap",
+    "x": 45,
+    "y": 172
+  },
+  {
+    "op": "wait",
+    "seconds": 3
+  },
+  {
+    "op": "tap",
+    "x": 128,
+    "y": 148
+  },
+  {
+    "op": "wait",
+    "seconds": 3
+  },
+  {
+    "op": "lobby"
+  },
+  {
+    "op": "end",
+    "tag": "end2"
+  },
+  {
+    "op": "score",
+    "tag": "score2"
+  },
+  {
+    "op": "finish"
+  }
+]

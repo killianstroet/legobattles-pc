@@ -83,14 +83,16 @@ const Source kSources[] = {
      {"64 sized.zip", "96 sized.zip", "Better Free Play maps pack.zip",
       "DIFFICULTY PATCH-first wave.zip"},
      4, "api.github.com", "/repos/Ryncat2000/Lego-Battles-Custom-Map-Archive/git/trees/main", false},
-    // The port's own (github.com/AgitationSkeleton/legobattles-custom-maps):
-    // the cut Mars maps rebuilt from their minimaps, the prototypes' Free
-    // Play maps that differ from the final game's, and Ninjago's Free Play maps
-    // converted to the retail format.
+    // The port's own (github.com/AgitationSkeleton/legobattles-custom-maps) is
+    // left out of the co-op fork's private build (owner's decision
+    // 2026-11-21: nothing to the public port's services; lb_overlay.cpp,
+    // lb_private_enforce). LB_PUBLIC_MAPS builds it back in.
+#ifdef LB_PUBLIC_MAPS
     {"LEGO Battles PC custom maps", "AgitationSkeleton/legobattles-custom-maps",
      "raw.githubusercontent.com", "/AgitationSkeleton/legobattles-custom-maps/main/", "custom",
      {"Mars beta maps.zip", "Prototype Free Play maps.zip", "Ninjago Free Play maps.zip"},
      3, "api.github.com", "/repos/AgitationSkeleton/legobattles-custom-maps/git/trees/main", false},
+#endif
 };
 const int kNumSources = (int)(sizeof kSources / sizeof kSources[0]);
 

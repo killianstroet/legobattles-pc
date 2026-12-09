@@ -1,0 +1,44 @@
+[
+  {
+    "op": "backend"
+  },
+  {
+    "op": "move",
+    "n": 0
+  },
+  {
+    "op": "wait",
+    "seconds": 5
+  },
+  {
+    "op": "pause",
+    "tag": "pause1"
+  },
+  {
+    "op": "resume",
+    "x": 128,
+    "y": 58,
+    "tag": "resume1"
+  },
+  {
+    "op": "move",
+    "n": 1
+  },
+  {
+    "op": "wait",
+    "seconds": 5
+  },
+  {
+    "op": "pause",
+    "tag": "pause2"
+  },
+  {
+    "op": "resume",
+    "x": 128,
+    "y": 58,
+    "tag": "resume2"
+  },
+  {
+    "op": "finish"
+  }
+]

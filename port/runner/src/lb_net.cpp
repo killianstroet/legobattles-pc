@@ -109,6 +109,8 @@ int g_peer_sport = 0;
 // 80 becomes 443, any other port is tried as it is. A server without TLS
 // leaves the plain request below to go ahead, and the log says so once.
 extern "C" int lb_setting_master_https(void);   /* lb_overlay.cpp */
+extern "C" int lb_lobby_seats(void);           /* co-op: lb_coop_four.inc (2 story, 4 versus) */
+extern "C" const char* lb_lobby_key_for(const char* host);   /* co-op: lb_overlay.cpp */
 bool lb_https_request(const std::string& host, int port, const std::string& method,
                       const std::string& path, const std::string& body,
                       std::string* reply, std::string* error);
@@ -119,6 +121,7 @@ std::string http_request_once(const std::string& host, int port,
                               const std::string& method, const std::string& path,
                               const std::string& body, std::string* error, int* status) {
     *status = 0;
+    if (!lb_private_net_allowed(host.c_str())) { *error = "blocked (private build)"; return {}; }
     if (lb_setting_master_https()) {
         std::string reply, herr;
         if (lb_https_request(host, port == 80 ? 443 : port, method, path, body, &reply,
@@ -169,6 +172,8 @@ std::string http_request_once(const std::string& host, int port,
 
     std::string request = method + " " + path + " HTTP/1.1\r\nHost: " + host +
                           "\r\nConnection: close\r\n";
+    if (const char* key = lb_lobby_key_for(host.c_str()); *key)   // co-op fork: our lobby server's key
+        request += std::string("X-LB-Key: ") + key + "\r\n";
     if (!body.empty()) {
         request += "Content-Type: application/json\r\nContent-Length: " +
                    std::to_string(body.size()) + "\r\n";
@@ -720,6 +725,7 @@ void request_stun() {
         static const struct { const char* host; uint16_t port; } kStun[] = {
             {"stun.l.google.com", 19302}, {"stun.cloudflare.com", 3478}};
         for (const auto& s : kStun) {
+            if (!lb_private_net_allowed(s.host)) continue;   // co-op fork: each host (Sol, batch 16)
             const uint32_t ip = resolve_ipv4(s.host);
             if (ip == INADDR_NONE) continue;
             nds_local_wireless_stun(ip, s.port);
@@ -2016,6 +2022,19 @@ void relay_tick(int s, const char* server, int port, long long now_ms) {
     }
     if (!ip || !joining) return;
     const bool quiet = recvd == g_rw_rx;
+    // co-op fork (2026-12-07): say once per host endpoint when the joiner has
+    // had nothing but hellos (or nothing) for 5 s, relay or not, so a test
+    // without a lobby code still shows whether the fallback would fire.
+    {
+        static uint32_t said_ip = 0u;
+        static uint16_t said_port = 0u;
+        if (quiet && now_ms - g_rw_at > 5000 && (said_ip != ip || said_port != pport)) {
+            said_ip = ip;
+            said_port = pport;
+            std::fprintf(stderr, "[lb_net] joiner: no useful traffic from the host "
+                         "in 5 s (state %d)\n", s);
+        }
+    }
     if (!lb_relay_forced() && !(quiet && now_ms - g_rw_at > 5000)) return;
     std::string srv, code;
     int sport = 0;
@@ -2067,6 +2086,14 @@ extern "C" void lb_net_auto_tick(const char* server, int port,
     // to 2 once the parent is up). It is advertised with the port this
     // instance is actually bound to, under the player's name.
     if (s != 2) g_user_stopped = false;
+    // CO-OP FORK: a new host lobby forgets the last session's learned guest
+    // even when nothing is advertised (the private build) -- that cleanup
+    // used to live only in the announce below (Sol, batch 16).
+    {
+        static int last_s = -1;
+        if (s == 2 && last_s != 2 && !auto_host) forget_learned_peer();
+        last_s = s;
+    }
     if (auto_host && s == 2 && !g_hosting.load() && !g_user_stopped.load() &&
         !g_busy.load() && now_ms >= g_auto_announce_at) {
         const unsigned short wp = nds_local_wireless_port();
@@ -2091,7 +2118,7 @@ extern "C" void lb_net_auto_tick(const char* server, int port,
                          "[lb_net] the game opened a lobby; advertising it on "
                          "UDP %u\n", (unsigned)wp);
             lb_net_announce(server, port, "LEGO Battles", player_name, "",
-                            (int)wp, 1, 3);
+                            (int)wp, 1, lb_lobby_seats());   // co-op fork: 2 story, 4 versus
         }
     }
     if (s != 2) g_auto_warned_off = false;
@@ -2273,6 +2300,60 @@ extern "C" void lb_net_apply_env_peer(void) {
     nds_local_wireless_set_peer(ip, (uint16_t)port);
     remember_manual_peer(ip, (uint16_t)port);
     std::fprintf(stderr, "[lb_net] LB_MP_PEER: peer %s:%d\n", host, port);
+}
+
+// CO-OP FORK: "Join by address" in the Multiplayer tab -- what LB_MP_PEER
+// does, typed in the game: the host's address:port becomes the bridge's
+// manual peer, and the game's own Multiplayer > Join screen then finds the
+// host as it finds a DS in the same room. 1 on success; `out` gets a status
+// line either way.
+extern "C" int lb_net_join_address(const char* spec, char* out, int cap) {
+    auto say = [&](const std::string& s) {
+        if (out && cap > 0) std::snprintf(out, (size_t)cap, "%s", s.c_str());
+        std::fprintf(stderr, "[lb_net] join by address: %s\n", s.c_str());
+        std::fflush(stderr);
+    };
+    std::string t = spec ? spec : "";
+    while (!t.empty() && std::isspace((unsigned char)t.back())) t.pop_back();
+    while (!t.empty() && std::isspace((unsigned char)t.front())) t.erase(t.begin());
+    const size_t colon = t.rfind(':');
+    if (colon == std::string::npos || colon == 0) {
+        say("type the host's address and port, for example 192.168.1.20:26710");
+        return 0;
+    }
+    const std::string host = t.substr(0, colon);
+    const int port = std::atoi(t.c_str() + colon + 1);
+    const uint32_t ip = resolve_ipv4(host.c_str());
+    if (ip == INADDR_NONE || port <= 0 || port > 65535) {
+        say("not an address:port the game can use: " + t);
+        return 0;
+    }
+    nds_local_wireless_set_peer(ip, (uint16_t)port);
+    remember_manual_peer(ip, (uint16_t)port);
+    {   // an address-only peer: no lobby code, no listing server, no relay
+        std::lock_guard<std::mutex> lock(g_mutex);
+        g_peer_code.clear();
+        g_peer_server.clear();
+        g_peer_sport = 0;
+    }
+    say(peer_set_text(ip, port, host.c_str()) + "; now open the game's Multiplayer > Join");
+    return 1;
+}
+
+// CO-OP FORK: hosting by address needs the bridge listening on the network,
+// not only on loopback (lb_net_announce did that as its first step; with no
+// lobby server it is the whole of it). Idempotent.
+extern "C" void lb_net_listen_for_address_join(void) {
+    nds_local_wireless_set_listen(1);
+}
+
+// This machine's address on its own network (local_ipv4: nothing is sent),
+// for the host to give a friend in the same house. 1 when known.
+extern "C" int lb_net_lan_text(char* out, int cap) {
+    if (!out || cap <= 0) return 0;
+    const std::string ip = local_ipv4();
+    std::snprintf(out, (size_t)cap, "%s", ip.c_str());
+    return ip.empty() ? 0 : 1;
 }
 
 // LB_NET_TEST=host:port queries once at startup and prints what came back, so

@@ -112,6 +112,16 @@ const char* lb_net_peer_text(void);
 // (0 and "" until known), and the bridge's link counters: frames sent, and
 // datagrams received from anything that is not a sibling on this machine.
 int         lb_net_public_text(char* out, int cap);
+// CO-OP FORK: Join by address (the host's "address:port" becomes the
+// bridge's peer; 1 on success, `out` a status line), the bridge listening on
+// the network for it, and this machine's own-network address (nothing sent).
+int         lb_net_join_address(const char* spec, char* out, int cap);
+void        lb_net_listen_for_address_join(void);
+int         lb_net_lan_text(char* out, int cap);
+// CO-OP FORK, private build: 1 when a port-side connection to `host` is
+// allowed (this PC, home networks, Tailscale, or LB_MASTER's host). Asked by
+// every HTTP/HTTPS request, download, relay connect and STUN request.
+int         lb_private_net_allowed(const char* host);
 // docs/405: what the router said to the UPnP request, or "" before one.
 const char* lb_net_upnp_text(void);
 void        lb_net_link_stats(unsigned* sent, unsigned* recvd);
@@ -887,6 +897,7 @@ int          lb_ai_tap_spells_live(void);
 #define LB_RULE2_SMART_MOVE     0x04   /* SG-0123 (docs/497): group moves spread over slots */
 #define LB_RULE2_THUNDER_FIX    0x08   /* SG-0127: a Thunder Hammer explodes on the unit it hits */
 #define LB_RULE2_FAST_PATH      0x10   /* SG-0131: the A* planner's per-tick budget 6 -> 1024 */
+#define LB_RULE2_STEADY_GOV     0x20   /* co-op fork: Faster CPU's governor aims at 40% of two frames, not 95% */
 int          lb_setting_fast_path(void);
 int          lb_fast_path_live(void);
 int          lb_setting_any_unit_repairs(void);   /* this machine's choice */

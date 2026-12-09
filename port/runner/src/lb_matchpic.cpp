@@ -34,6 +34,7 @@ extern "C" {
 #include <map>
 #include <string>
 #include <vector>
+extern "C" uint32_t coop_four_lobby_rec(int p);   /* co-op fork: lb_coop_four.inc */
 
 extern "C" void lb_net_post_match_image(const unsigned char* png, size_t n,
                                         const char* map_name);
@@ -314,13 +315,15 @@ constexpr int kMaxPlayers = 8;
 uint32_t bgr555_to_rgba(unsigned c);
 uint32_t team_colour_rgba(unsigned c);
 int lobby_colour_index(int player) {
-    if (player < 0 || player >= 3) return -1;
-    const unsigned c = (bus_read_u8(0x0215B814u + 0x2Cu * (uint32_t)player + 0x20u) >> 2) & 7u;
+    const uint32_t rec = coop_four_lobby_rec(player);   // co-op fork: four players' moved records
+    if (!rec) return -1;
+    const unsigned c = (bus_read_u8(rec + 0x20u) >> 2) & 7u;
     return c <= 6u ? (int)c : -1;
 }
 uint32_t lobby_colour(int player) {
-    if (player < 0 || player >= 3) return 0;
-    return team_colour_rgba((bus_read_u8(0x0215B814u + 0x2Cu * (uint32_t)player + 0x20u) >> 2) & 7u);
+    const uint32_t rec = coop_four_lobby_rec(player);   // co-op fork: four players' moved records
+    if (!rec) return 0;
+    return team_colour_rgba((bus_read_u8(rec + 0x20u) >> 2) & 7u);
 }
 uint32_t team_colour_rgba(unsigned c) {
     if (c > 6u) return 0;
@@ -834,8 +837,8 @@ extern "C" void lb_matchpic_note_player(int player, const unsigned char rec[20])
     // The others: the lobby's own player records (0x0215B814 + 0x2C per
     // station, the name first, 11 bytes; the hero at +0x14 is what
     // lb_net_local_hero reads), already through the swear filter.
-    if (!name[0] && player < 3) {
-        const uint32_t rec_at = 0x0215B814u + 0x2Cu * (uint32_t)player;
+    if (!name[0] && coop_four_lobby_rec(player)) {   // co-op fork: the moved records too
+        const uint32_t rec_at = coop_four_lobby_rec(player);
         int n = 0;
         bool ok = true;
         for (; n < 11; ++n) {

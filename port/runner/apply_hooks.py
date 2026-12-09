@@ -150,6 +150,7 @@ def replace(path, old, new):
 
 
 def apply(runner_dir, imgui_dir):
+    _texture_owned_root(runner_dir) # fail before any write outside this checkout's assembly
     front = os.path.join(runner_dir, "src", "frontend.cpp")
     gpu = os.path.join(runner_dir, "src", "gpu2d.cpp")
     mainc = os.path.join(runner_dir, "src", "main.cpp")
@@ -11230,6 +11231,7 @@ def apply(runner_dir, imgui_dir):
             "            if (ReadLe32(datagram + 8u) == kLbVwh) {\n")
     done.append("wifi_net.cpp: a host sends a joiner its mod map (docs/432)")
 
+
     # 0zzzzzzzzzzzzz-433. 3D RESOLUTION: the 3D layer drawn N times as wide and
     # tall (BR-0003). The native renderer is left exactly as it is, so the
     # picture the simulation, the HUD moves and the field locator read does not
@@ -12323,12 +12325,457 @@ def apply(runner_dir, imgui_dir):
     # Last, once every patch has been written: hold the mtime of any file whose
     # patched CONTENT is unchanged since the previous build, so make does not
     # invalidate all 302 generated banks over a timestamp. See stamp_written().
+    _texture_apply_normal(runner_dir)
+    done.append("host texture store assembled (off by default)")
     done.append(stamp_written())
 
     return done
 
 
+_TEXTURE_RENDERER_FILES = tuple("vendor/melonds/" + n for n in (
+    "GPU3D.h", "GPU3D.cpp", "GPU.h", "GPU3D_Soft.h", "GPU3D_Soft.cpp",
+    "GPU3D_Texcache.h", "GPU3D_Compute.cpp")) + ("src/gpu3d.cpp", "src/debug_server.cpp")
+
+
+def _coop_soft_fog_present(change):
+    # CO-OP FORK (2026-12-07): NO FOG SQUARES WHEN ZOOMED, FOG ONLY. The
+    # cartridge draws fog-of-war as a one-pixel checkerboard (fog pixels on one
+    # diagonal lattice, the terrain showing through on the other), which a DS
+    # screen shows as a tint. At a non-integer stretch (lb_render_field: exact
+    # prescale, one linear pass) the checkerboard beats against the screen
+    # pixels: big light and dark squares, worse the further out (owner's
+    # screenshots; "Magnification 1.0" presents at 1.066x on their window
+    # because the surface stops at 768 rows). Softening the whole picture was
+    # tried and REJECTED by the owner (it blurs every sprite): never do that.
+    # Instead, below 3x at a non-integer stretch, only pixels that are part of
+    # a checkerboard are averaged with their neighbours before the upload:
+    #   a pixel whose four corners equal it and whose four sides all differ
+    #   (a fog pixel) becomes the average of itself and its sides;
+    #   a pixel whose four sides are one colour that differs from it, with the
+    #   pixels two to the left and right not that colour (so a lone dot on
+    #   plain ground is left alone), becomes the average of itself and that
+    #   colour.
+    # Everything else (sprites, terrain, the HUD) is untouched. The scale is
+    # the previous frame's. LB_FOG_SOFT=0 turns it off.
+    change("src/frontend.cpp",
+           "static void lb_render_field(FrontendPresentation& presentation,\n",
+           r"""/* co-op fork (2026-12-07): fog-only softening at an in-between stretch. */
+static float lb_field_scale_last = 0.0f;
+static std::vector<uint32_t> lb_fogsoft_buf;
+static inline uint32_t lb_avg2(uint32_t a, uint32_t b) {
+    return (((a ^ b) & 0xFEFEFEFEu) >> 1) + (a & b);
+}
+static const uint32_t* lb_fog_soften(const uint32_t* px, int w, int h) {
+    static const bool on = [] {
+        const char* v = std::getenv("LB_FOG_SOFT");
+        return !(v && v[0] == '0');
+    }();
+    const float s = lb_field_scale_last;
+    const float n = (float)(int)(s + 0.5f);
+    const float d = s > n ? s - n : n - s;
+    if (!on || !px || w < 5 || h < 3 || s < 1.0f || s >= 3.0f || d <= 0.001f)
+        return px;
+    static bool said = false;
+    if (!said) {
+        said = true;
+        std::fprintf(stderr, "[lb_fogsoft] fog checkerboard softened at %.3fx "
+                     "(%dx%d)\n", (double)s, w, h);
+    }
+    lb_fogsoft_buf.assign(px, px + (size_t)w * (size_t)h);
+    uint32_t* o = lb_fogsoft_buf.data();
+    for (int y = 1; y < h - 1; ++y) {
+        const uint32_t* u = px + (size_t)(y - 1) * (size_t)w;
+        const uint32_t* c = u + w;
+        const uint32_t* dn = c + w;
+        uint32_t* out = o + (size_t)y * (size_t)w;
+        for (int x = 2; x < w - 2; ++x) {
+            const uint32_t p = c[x];
+            const uint32_t l = c[x - 1], r = c[x + 1], t = u[x], b = dn[x];
+            if (l == p || r == p || t == p || b == p) continue;
+            if (l == r && r == t && t == b) {
+                if (c[x - 2] != l && c[x + 2] != l) out[x] = lb_avg2(p, l);
+            } else if (u[x - 1] == p && u[x + 1] == p && dn[x - 1] == p &&
+                       dn[x + 1] == p) {
+                out[x] = lb_avg2(p, lb_avg2(lb_avg2(l, r), lb_avg2(t, b)));
+            }
+        }
+    }
+    return o;
+}
+static void lb_render_field(FrontendPresentation& presentation,
+""")
+    change("src/frontend.cpp",
+           "    const int whole = (int)scale;\n"
+           "    const float frac = scale - (float)whole;\n"
+           "    SDL_Renderer* r = presentation.renderers[1];\n",
+           "    const int whole = (int)scale;\n"
+           "    const float frac = scale - (float)whole;\n"
+           "    lb_field_scale_last = scale;   /* co-op fork: lb_fog_soften */\n"
+           "    SDL_Renderer* r = presentation.renderers[1];\n")
+    change("src/frontend.cpp",
+           "        SDL_UpdateTexture(presentation.textures[1], &lb_bot_src,\n"
+           "                          bottom_pixels,\n",
+           "        SDL_UpdateTexture(presentation.textures[1], &lb_bot_src,\n"
+           "                          lb_fog_soften(bottom_pixels, lb_bot_src.w, lb_bot_src.h),   /* co-op fork */\n")
+
+
+def _coop_four_pc_peers(change):
+    # CO-OP FORK (2026-12-04): A HOST ANSWERS EVERY REMOTE JOINER, NOT ONLY THE
+    # FIRST. The bridge kept one remote endpoint (5d): the first foreign
+    # datagram's source. Copies on one PC reach each other by the broadcast
+    # sweep over base..base+15, so three and four test copies worked; across
+    # PCs the second and third joiners' hellos reached the host, which never
+    # sent anything back to them (reproduced on one PC with each copy on its
+    # own UDP base: joiners 2 and 3 never got a lobby record; Sol batch 37 Q6).
+    # Now a listening host also keeps up to seven more endpoints, refreshed by
+    # each datagram from them; every datagram it sends goes to those heard in
+    # the last 60 s too. A full table replaces the entry silent longest, if
+    # that one has been silent for 15 s. Cleared when listening or the chosen
+    # peer is set again. Relayed datagrams never teach an endpoint (docs/424).
+    change("src/wifi_net.cpp",
+            "    bool lb_peer_learned_ = false;\n",
+            "    bool lb_peer_learned_ = false;\n"
+            "    /* co-op fork: a host's other remote joiners. */\n"
+            "    static constexpr int kLbExtraPeers = 7;\n"
+            "    uint32_t lb_extra_ip_[kLbExtraPeers] = {};\n"
+            "    uint16_t lb_extra_port_[kLbExtraPeers] = {};\n"
+            "    std::chrono::steady_clock::time_point lb_extra_seen_[kLbExtraPeers]{};\n"
+            "    int lb_extra_n_ = 0;\n"
+            "    void LbSeenExtra(uint32_t ip, uint16_t port) {\n"
+            "        if (ip == lb_peer_ip_ && port == lb_peer_port_) return;\n"
+            "        const auto now = std::chrono::steady_clock::now();\n"
+            "        for (int k = 0; k < lb_extra_n_; ++k)\n"
+            "            if (lb_extra_ip_[k] == ip && lb_extra_port_[k] == port) {\n"
+            "                lb_extra_seen_[k] = now;\n"
+            "                return;\n"
+            "            }\n"
+            "        int k = lb_extra_n_;\n"
+            "        if (k >= kLbExtraPeers) {\n"
+            "            k = 0;\n"
+            "            for (int j = 1; j < kLbExtraPeers; ++j)\n"
+            "                if (lb_extra_seen_[j] < lb_extra_seen_[k]) k = j;\n"
+            "            if (now - lb_extra_seen_[k] < std::chrono::seconds(15)) return;\n"
+            "        } else {\n"
+            "            ++lb_extra_n_;\n"
+            "        }\n"
+            "        lb_extra_ip_[k] = ip;\n"
+            "        lb_extra_port_[k] = port;\n"
+            "        lb_extra_seen_[k] = now;\n"
+            "        melonDS::Platform::Log(melonDS::Platform::Info,\n"
+            "            \"[local_mp] another peer learned %u.%u.%u.%u:%u (slot %d)\\n\",\n"
+            "            (unsigned)(ip & 0xFFu), (unsigned)((ip >> 8) & 0xFFu),\n"
+            "            (unsigned)((ip >> 16) & 0xFFu), (unsigned)((ip >> 24) & 0xFFu),\n"
+            "            (unsigned)port, k);\n"
+            "    }\n")
+    change("src/wifi_net.cpp",
+            "            if (lb_listen_ && lb_peer_ip_ == 0u && !sibling && !lb_relayed) {\n",
+            "            /* co-op fork: every remote joiner, not only the first. */\n"
+            "            if (lb_listen_ && lb_peer_ip_ != 0u && !sibling && !lb_relayed)\n"
+            "                LbSeenExtra(from.sin_addr.s_addr, ntohs(from.sin_port));\n"
+            "            if (lb_listen_ && lb_peer_ip_ == 0u && !sibling && !lb_relayed) {\n")
+    change("src/wifi_net.cpp",
+            "        /* docs/424: and to the relay, while it carries someone. */\n"
+            "        if (lb_relay_active()) {\n",
+            "        /* co-op fork: and to a host's other remote joiners. */\n"
+            "        if (lb_extra_n_ > 0 && !lb_relay_direct_off()) {\n"
+            "            const auto now = std::chrono::steady_clock::now();\n"
+            "            for (int k = 0; k < lb_extra_n_; ++k) {\n"
+            "                if (now - lb_extra_seen_[k] > std::chrono::seconds(60)) continue;\n"
+            "                sockaddr_in remote{};\n"
+            "                remote.sin_family = AF_INET;\n"
+            "                remote.sin_addr.s_addr = lb_extra_ip_[k];\n"
+            "                remote.sin_port = htons(lb_extra_port_[k]);\n"
+            "                if (::sendto(socket_,\n"
+            "                             reinterpret_cast<const char*>(datagram.data()),\n"
+            "                             static_cast<int>(datagram.size()), 0,\n"
+            "                             reinterpret_cast<sockaddr*>(&remote),\n"
+            "                             sizeof(remote)) != SOCKET_ERROR)\n"
+            "                    sent = len;\n"
+            "            }\n"
+            "        }\n"
+            "        /* docs/424: and to the relay, while it carries someone. */\n"
+            "        if (lb_relay_active()) {\n")
+    change("src/wifi_net.cpp",
+            "        lb_listen_ = on;\n",
+            "        lb_listen_ = on;\n"
+            "        lb_extra_n_ = 0;   /* co-op fork */\n")
+    change("src/wifi_net.cpp",
+            "        lb_peer_port_ = port;\n",
+            "        lb_peer_port_ = port;\n"
+            "        lb_extra_n_ = 0;   /* co-op fork */\n")
+    print("  co-op: a host answers every remote joiner")
+
+
+def _texture_owned_root(runner_dir):
+    from pathlib import Path
+    root, owner = Path(runner_dir).resolve(), Path(__file__).resolve().parent
+    if root != (owner / "tree/runner").resolve() and not (
+            root.name == "runner" and root.is_relative_to((owner / "check").resolve())):
+        raise HookError("texture-store hooks require this checkout's own assembled runner")
+    return root, owner
+
+
+def _texture_restore_native_inputs(runner_dir):
+    # Restore the saved native inputs before reapplying the texture stage to
+    # an already prepared runner. The older full port patcher needs pristine
+    # upstream input; its individual replacements are intentionally strict.
+    root, _ = _texture_owned_root(runner_dir)
+    marker = root / ".lb-texture-native-inputs.json"
+    if not marker.exists():
+        return
+    inputs = json.loads(marker.read_text(encoding="utf-8"))
+    if set(inputs) != set(_TEXTURE_RENDERER_FILES) | {"CMakeLists.txt"}:
+        raise HookError("invalid texture native-input manifest")
+    for rel, source in inputs.items():
+        target = root / rel
+        if target.read_text(encoding="utf-8") != source:
+            target.write_text(source, encoding="utf-8", newline="\n")
+
+
+def _texture_apply_normal(runner_dir):
+    root, _ = _texture_owned_root(runner_dir)
+    inputs = {rel: (root / rel).read_text(encoding="utf-8")
+              for rel in _TEXTURE_RENDERER_FILES + ("CMakeLists.txt",)}
+    (root / ".lb-texture-native-inputs.json").write_text(json.dumps(inputs), encoding="utf-8")
+    apply_texture_store(root, {rel: inputs[rel] for rel in _TEXTURE_RENDERER_FILES})
+
+
+def apply_texture_store(runner_dir, native_templates=None):
+    """Opt-in hooks for an already assembled release runner; never upstream.
+
+    Used by --texture-store after scripts/build_runner.sh assembles the pinned
+    release-source base. Each anchor is exact and reruns are idempotent.
+    """
+    from pathlib import Path
+    import re
+    import shutil
+    root, owner = _texture_owned_root(runner_dir)
+    for name in ("lb_texture_store.cpp", "lb_texture_store.h", "lb_patches.cpp"):
+        source, target = owner / "src" / name, root / "src" / name
+        if not target.exists() or target.read_bytes() != source.read_bytes():
+            target.write_bytes(source.read_bytes())
+        _written.add(os.path.abspath(target))
+    table = (root / "src/lb_patches.cpp").read_text(encoding="utf-8")
+    table = table[table.index("const NdsDispatchEntry kOverrideTable[]"):table.index("const NdsDispatchEntry* const kOverrides")]
+    addresses = [int(a, 16) for a in re.findall(r"\},\s*/\* (0x[0-9A-Fa-f]{8}) \*/", table)]
+    if any(a >= b for a, b in zip(addresses, addresses[1:])):
+        raise HookError("texture-store override table is not strictly sorted")
+
+    # Normal assembly supplies its prepared native files; the isolated proof
+    # may instead use the pinned, read-only release copy.
+    if native_templates is None:
+        relative = "releases/v0.4.24/runner-source/LegoBattles-PC-0.4.24-runner-source/runner"
+        base = next((p / relative for p in owner.parents if (p / relative).is_dir()), None)
+        if base is None:
+            raise HookError("prepared release runner not found; use normal build.sh assembly")
+        templates = {rel: (base / rel).read_text(encoding="utf-8") for rel in _TEXTURE_RENDERER_FILES}
+    else:
+        if set(native_templates) != set(_TEXTURE_RENDERER_FILES):
+            raise HookError("incomplete native renderer inputs")
+        templates = dict(native_templates)
+    def read_rel(rel):
+        return templates[rel] if rel in templates else (root / rel).read_text(encoding="utf-8")
+    def write_rel(rel, value):
+        if rel in templates:
+            templates[rel] = value
+        else:
+            p = root / rel
+            if p.read_text(encoding="utf-8") != value:
+                p.write_text(value, encoding="utf-8", newline="\n")
+            _written.add(os.path.abspath(p))
+
+    def change(rel, old, new, count=1):
+        p = root / rel
+        s = read_rel(rel)
+        if s.count(new) == count:
+            return
+        if s.count(old) != count:
+            raise HookError("texture-store anchor %s: expected %d, got %d: %r" % (rel, count, s.count(old), old[:80]))
+        write_rel(rel, s.replace(old, new))
+
+    def span(rel, first, after, replacement):
+        p = root / rel
+        s = read_rel(rel)
+        if replacement in s:
+            return
+        if s.count(first) != 1 or s.count(after) != 1:
+            raise HookError("texture-store span: " + rel)
+        i, j = s.index(first), s.index(after)
+        write_rel(rel, s[:i] + replacement + s[j:])
+
+    change("CMakeLists.txt", "    src/lb_patches.cpp\n", "    src/lb_patches.cpp\n    src/lb_texture_store.cpp\n")
+    gh = "vendor/melonds/GPU3D.h"
+    change(gh, "struct Polygon\n", '#include "../../src/lb_texture_store.h"\n\nstruct Polygon\n')
+    # The include must be outside melonDS, since the host API is global.
+    p = root / gh
+    s = read_rel(gh)
+    s = s.replace('#include "../../src/lb_texture_store.h"\n\nstruct Polygon', 'struct Polygon')
+    if '#include "../../src/lb_texture_store.h"' not in s:
+        pos = s.index("namespace melonDS")
+        s = s[:pos] + '#include "../../src/lb_texture_store.h"\n\n' + s[pos:]
+    write_rel(gh, s)
+    change(gh, "    u32 TexPalette;\n", "    u32 TexPalette;\n    LbTextureView HostTexture;\n")
+    change(gh, "            u8 Command;\n", "            u8 Command;\n            u8 HostTokenLo;\n            u16 HostTokenHi;\n")
+    change(gh, "    } CmdFIFOEntry;\n", "    } CmdFIFOEntry;\n    static_assert(sizeof(CmdFIFOEntry) == 8); // retain native FIFO/save layout\n")
+    change(gh, "    u32 TexParam = 0;\n", "    u32 TexParam = 0;\n    LbTextureView HostTexture{};\n")
+    gc = "vendor/melonds/GPU3D.cpp"
+    for assign in ("entry.Command = CurCommand & 0xFF;", "entry.Command = (addr & 0x1FC) >> 2;"):
+        old = "        " + assign
+        new = old + "\n        entry.HostTokenLo = 0; entry.HostTokenHi = 0;\n        if (entry.Command == 0x2A) {\n            const auto host = lb_texture_take_binding();\n            entry.HostTokenLo = host.token & 0xFF; entry.HostTokenHi = host.token >> 8;\n            lb_texture_queue_trace(\"queued\", host, val);\n        }"
+        if "CurCommand" in assign:
+            # The two supported army emitters use direct MMIO. Packed model
+            # commands remain native even inside a scoped sprite draw.
+            new = old + "\n        entry.HostTokenLo = 0; entry.HostTokenHi = 0;\n        if (entry.Command == 0x2A) lb_texture_queue_trace(\"native packed\", {}, val);"
+        change(gc, old, new)
+    change(gc, "            TexParam = entry.Param;\n", "            TexParam = entry.Param;\n            HostTexture = lb_texture_view(u32(entry.HostTokenLo) | (u32(entry.HostTokenHi) << 8));\n            lb_texture_queue_trace(\"latched\", HostTexture, TexParam);\n")
+    change(gc, "    poly->TexPalette = TexPalette;\n", "    poly->TexPalette = TexPalette;\n    poly->HostTexture = HostTexture;\n    lb_texture_polygon_trace(HostTexture, TexParam, TexPalette);\n")
+    change(gc, "    TexParam = 0;\n", "    TexParam = 0;\n    HostTexture = {};\n")
+    change(gc, '    file->Section("GP3D");', '    if (lb_texture_enabled()) { file->Error = true; return; } // experimental host images have no savestate codec\n    file->Section("GP3D");')
+    change("vendor/melonds/GPU.h", "        return *(T*)&VRAMFlat_Texture[addr & 0x7FFFF];", "        if (lb_texture_reader.bytes) return lb_texture_read<T>(addr);\n        return *(T*)&VRAMFlat_Texture[addr & 0x7FFFF];")
+    sh = "vendor/melonds/GPU3D_Soft.h"
+    sc = "vendor/melonds/GPU3D_Soft.cpp"
+    for rel in (sh, sc):
+        change(rel, "u16* color, u8* alpha) const", "u16* color, u8* alpha, LbTextureView host) const")
+    change(sc, "    u32 vramaddr = (texparam & 0xFFFF) << 3;", '    LbTextureReadScope hostScope(host);\n    lb_texture_sample_trace("soft", host, texparam);\n    u32 vramaddr = (texparam & 0xFFFF) << 3;')
+    change(sc, "s, t, &tcolor, &talpha);", "s, t, &tcolor, &talpha, polygon->HostTexture);")
+    change(sc, "&talpha, polygon->HostTexture);", "&talpha, polygon->HostTexture);\n        if (polygon->HostTexture.id) lb_texture_pixel_trace(polygon->HostTexture, tcolor, talpha);")
+    change(sh, "    bool FrameIdentical", "    uint64_t HostGeneration = 0;\n    bool FrameIdentical")
+    change(sc, "    FrameIdentical = !(textureChanged || texPalChanged) && gpu.GPU3D.RenderFrameIdentical;", "    const uint64_t hostGeneration = lb_texture_generation();\n    const bool hostChanged = hostGeneration != HostGeneration;\n    HostGeneration = hostGeneration;\n    FrameIdentical = !(textureChanged || texPalChanged || hostChanged) && gpu.GPU3D.RenderFrameIdentical;")
+    tc = "vendor/melonds/GPU3D_Texcache.h"
+    change(tc, "#include <unordered_map>", "#include <unordered_map>\n#include <map>\n#include <tuple>")
+    change(tc, "        if (textureChanged || texPalChanged)\n", "        const uint64_t hostGeneration = lb_texture_generation();\n        const bool hostChanged = hostGeneration != HostGeneration;\n        HostGeneration = hostGeneration;\n        if (textureChanged || texPalChanged || hostChanged)\n")
+    change(tc, "            //printf(\"check invalidation %d\\n\", TexCache.size());", "            if (texPalChanged) for (auto i = HostCache.begin(); i != HostCache.end();) {\n                auto& e = i->second;\n                if (e.TexPalSize && CheckInvalid(e.TexPalStart, e.TexPalSize, e.TexPalHash, texPalDirty.Data, gpu.VRAMFlat_TexPal, sizeof(gpu.VRAMFlat_TexPal))) {\n                    FreeTextures[e.WidthLog2][e.HeightLog2].push_back(e.Texture); i = HostCache.erase(i);\n                } else ++i;\n            }\n            //printf(\"check invalidation %d\\n\", TexCache.size());")
+    change(tc, "u32*& helper)\n", "u32*& helper, LbTextureView host = {})\n")
+    change(tc, "        // remove sampling and texcoord gen params", '        LbTextureReadScope hostScope(host);\n        lb_texture_sample_trace("compute", host, texParam);\n        // remove sampling and texcoord gen params')
+    span(tc, "        auto it = Cache.find(key);", "        u32 widthLog2", """        const auto hostKey = std::make_tuple(host.id, host.version, key);
+        TexCacheEntry* hit = nullptr;
+        if (host.id) {
+            auto i = HostCache.find(hostKey); if (i != HostCache.end()) hit = &i->second;
+        } else {
+            auto i = Cache.find(key); if (i != Cache.end()) hit = &i->second;
+        }
+        if (hit) {
+            textureHandle = hit->Texture.TextureID; layer = hit->Texture.Layer;
+            helper = &hit->LastVariant; return;
+        }
+
+""")
+    change(tc, "        for (int i = 0; i < 2; i++)", "        for (int i = 0; !host.id && i < 2; i++)")
+    change(tc, "        helper = &Cache.emplace(std::make_pair(key, entry)).first->second.LastVariant;", "        if (host.id) helper = &HostCache.emplace(hostKey, entry).first->second.LastVariant;\n        else helper = &Cache.emplace(std::make_pair(key, entry)).first->second.LastVariant;")
+    change(tc, "        TexLoader.UploadTexture(storagePlace.TextureID, width, height, storagePlace.Layer, DecodingBuffer);", "        TexLoader.UploadTexture(storagePlace.TextureID, width, height, storagePlace.Layer, DecodingBuffer);\n        lb_texture_decode_trace(host, storagePlace.Layer, DecodingBuffer, width*height);")
+    change(tc, "        Cache.clear();", "        Cache.clear();\n        HostCache.clear(); HostGeneration = 0;")
+    change(tc, "    std::unordered_map<u64, TexCacheEntry> Cache;", "    std::unordered_map<u64, TexCacheEntry> Cache;\n    std::map<std::tuple<u32,u32,u64>, TexCacheEntry> HostCache;\n    uint64_t HostGeneration = 0;")
+    cc = "vendor/melonds/GPU3D_Compute.cpp"
+    change(cc, "            foundVariant = prevPolygon->TexParam == polygon->TexParam", "            if (prevPolygon->TexParam == polygon->TexParam && prevPolygon->TexPalette == polygon->TexPalette)\n                lb_texture_fastpath_trace(prevPolygon->HostTexture, polygon->HostTexture, polygon->TexParam);\n            foundVariant = lb_texture_same(prevPolygon->HostTexture, polygon->HostTexture)\n                && prevPolygon->TexParam == polygon->TexParam")
+    change(cc, "variant.Texture, prevTexLayer, textureLastVariant);", "variant.Texture, prevTexLayer, textureLastVariant, polygon->HostTexture);")
+    # Reference-counted versions: FIFO leases end at execution; polygons and
+    # the hi-res partner pin their own snapshots until their next safe rebuild.
+    for rel in (sh, sc):
+        change(rel, "LbTextureView host) const", "const LbTextureView& host) const")
+    change(sc, '    LbTextureReadScope hostScope(host);\n    lb_texture_sample_trace("soft", host, texparam);',
+        '    if (host.suppressed) { *color=0; *alpha=0; return; }\n'
+        '    if (lb_texture_active) lb_texture_sample_trace("soft", host, texparam);')
+    # One raw reader scope covers the scanline. Constructing/destroying it
+    # for every texel also cost time with the store switched off.
+    change(sc, 'void SoftRenderer::RenderPolygonScanline(const GPU& gpu, RendererPolygon* rp, s32 y)\n{\n    Polygon* polygon = rp->PolyData;',
+        'void SoftRenderer::RenderPolygonScanline(const GPU& gpu, RendererPolygon* rp, s32 y)\n{\n    Polygon* polygon = rp->PolyData;\n'
+        '    LbTextureReadScope hostScope(polygon->HostTexture);')
+    change("vendor/melonds/GPU.h", "if (lb_texture_reader.bytes) return",
+           "if (lb_texture_active && lb_texture_reader.bytes) return")
+    change(gc, "            CurPolygonRAM = &PolygonRAM[CurRAMBank ? 2048 : 0];\n\n            NumVertices = 0;",
+        "            CurPolygonRAM = &PolygonRAM[CurRAMBank ? 2048 : 0];\n"
+        "            // VCount144 joined the previous software/band/hi-res work.\n"
+        "            if (lb_texture_active) for (u32 i=0; i<2048; ++i) CurPolygonRAM[i].HostTexture = {};\n\n            NumVertices = 0;")
+    change(gc, "    if (CurrentRenderer)\n        CurrentRenderer->Reset(NDS.GPU);\n}",
+        "    if (CurrentRenderer)\n        CurrentRenderer->Reset(NDS.GPU);\n"
+        "    HostTexture = {};\n    for (auto& poly : PolygonRAM) poly.HostTexture = {};\n"
+        "    lb_texture_gpu_reset();\n}")
+    change(gc, "void GPU3D::VCount215(GPU& gpu) noexcept",
+        "void GPU3D::VCount215(GPU& gpu) noexcept") # exact anchor guard below
+    tail = "    }\n}\n\nvoid GPU3D::VCount215(GPU& gpu) noexcept"
+    change(gc, tail,
+        "    }\n"
+        "    if (lb_texture_drain_requested()) {\n"
+        "        // No queued texture command remains; prior frame workers joined at 144.\n"
+        "        HostTexture.retire();\n"
+        "        for (auto& poly : PolygonRAM) poly.HostTexture.retire();\n"
+        "        lb_texture_render_drained();\n"
+        "    }\n"
+        "    lb_texture_collect();\n"
+        "}\n\nvoid GPU3D::VCount215(GPU& gpu) noexcept")
+    change(tc, "LbTextureView host = {})", "const LbTextureView& host = {})")
+    change(tc, "std::make_tuple(host.id, host.version, key)",
+           "std::make_tuple(host.id, host.version, host.suppressed, key)")
+    change(tc, "std::tuple<u32,u32,u64>", "std::tuple<u32,u32,bool,u64>")
+    change(tc, "        u32 LastVariant; // very cheap way to make variant lookup faster",
+           "        u32 HostToken;\n        u32 LastVariant; // very cheap way to make variant lookup faster")
+    change(tc, "        TexCacheEntry entry = {0};",
+           "        TexCacheEntry entry = {0};\n        entry.HostToken = host.token;")
+    change(tc, "        if (fmt == 7)\n",
+           "        if (host.suppressed) { std::fill_n(DecodingBuffer, width*height, 0u); }\n        else if (fmt == 7)\n")
+    change(tc, "        bool textureChanged = gpu.MakeVRAMFlat_TextureCoherent(textureDirty);",
+        "        bool hostRetired = false;\n"
+        "        for (auto i=HostCache.begin(); i!=HostCache.end();) {\n"
+        "            if (!lb_texture_token_live(i->second.HostToken)) {\n"
+        "                auto& e=i->second;\n"
+        "                FreeTextures[e.WidthLog2][e.HeightLog2].push_back(e.Texture);\n"
+        "                i=HostCache.erase(i); hostRetired=true;\n"
+        "            } else ++i;\n"
+        "        }\n"
+        "        bool textureChanged = gpu.MakeVRAMFlat_TextureCoherent(textureDirty);")
+    change(tc, "if (textureChanged || texPalChanged || hostChanged)",
+               "if (textureChanged || texPalChanged || hostChanged || hostRetired)")
+    change(gc, "    lb_texture_polygon_trace(HostTexture, TexParam, TexPalette);",
+               "    lb_texture_polygon_trace(HostTexture, TexParam, TexPalette);\n"
+               "    lb_texture_palette_trace(HostTexture, TexPalette);")
+    change(gc, "const auto host = lb_texture_take_binding();",
+               "const auto host = lb_texture_active ? lb_texture_take_binding() : LbTextureView{};")
+    change(gc, 'if (entry.Command == 0x2A) lb_texture_queue_trace("native packed", {}, val);',
+               'if (lb_texture_active && entry.Command == 0x2A) lb_texture_queue_trace("native packed", {}, val);')
+    change(gc, "HostTexture = lb_texture_view(u32(entry.HostTokenLo) | (u32(entry.HostTokenHi) << 8));",
+               "HostTexture = lb_texture_active ? lb_texture_view(u32(entry.HostTokenLo) | (u32(entry.HostTokenHi) << 8)) : LbTextureView{};")
+    change(gc, 'lb_texture_queue_trace("latched", HostTexture, TexParam);',
+               'if (lb_texture_active) lb_texture_queue_trace("latched", HostTexture, TexParam);')
+    change("src/gpu3d.cpp", '#include "gpu3d.h"', '#include "gpu3d.h"\n#include "lb_texture_store.h"')
+    change("src/gpu3d.cpp", '    if (!renderer) {\n        auto replacement = std::make_unique<melonDS::SoftRenderer>();',
+        '    if (!renderer) {\n        if (!lb_texture_backend_change_allowed("soft")) return;\n'
+        '        auto replacement = std::make_unique<melonDS::SoftRenderer>();')
+    change("src/gpu3d.cpp", 'bool nds_gpu3d_use_compute_renderer() {\n',
+        'bool nds_gpu3d_use_compute_renderer() {\n    if (!lb_texture_backend_change_allowed("compute")) return false;\n')
+    change("src/debug_server.cpp", '#include "gpu3d.h"', '#include "gpu3d.h"\n#include "lb_texture_store.h"')
+    change("src/debug_server.cpp", '    if (cmd == "ping") return "{\\"pong\\":true}";',
+        '    if (cmd == "texture_store") return lb_texture_debug_status();\n'
+        '    if (cmd == "texture_backend") return lb_texture_debug_backend_request(json_str(line, "renderer"));\n'
+        '    if (cmd == "ping") return "{\\"pong\\":true}";')
+    _coop_four_pc_peers(change)   # co-op fork, 2026-12-04
+    _coop_soft_fog_present(change)   # co-op fork, 2026-12-07
+    for rel, value in templates.items():
+        target = root / rel
+        if target.read_text(encoding="utf-8") != value:
+            target.write_text(value, encoding="utf-8", newline="\n")
+        _written.add(os.path.abspath(target))
+    print("  host texture integration applied (native FIFO entry remains eight bytes)")
+
+
 def main():
+    if len(sys.argv) == 4 and sys.argv[1] == "--texture-store-prepared":
+        import re
+        root, _ = _texture_owned_root(sys.argv[2])
+        _texture_restore_native_inputs(root)
+        # The supplied release source has an absolute ImGui prefix. Only
+        # relocate its source/include lines in this assembled copy.
+        cmake = root / "CMakeLists.txt"
+        text = cmake.read_text(encoding="utf-8")
+        prefix = sys.argv[3].replace("\\", "/")
+        text = re.sub(r'(?m)^(\s*)D:/Claude_RTSGames/tools/imgui([^\r\n]*)$',
+                      lambda m: m[1] + json.dumps(prefix + m[2].strip()), text)
+        cmake.write_text(text, encoding="utf-8", newline="\n")
+        _texture_apply_normal(root)
+        print(stamp_written())
+        return 0
+    if len(sys.argv) == 3 and sys.argv[1] == "--texture-store":
+        apply_texture_store(sys.argv[2])
+        return 0
     if len(sys.argv) != 3:
         print(__doc__)
         return 2

@@ -22,6 +22,10 @@ logs/
 *.dll
 __pycache__/
 *.pyc
+port/runner/.hookstamps.json
 node_modules/
 .wrangler/
 .dev.vars
+
+# The lobby server key (co-op fork): never committed.
+port/runner/src/lb_coop_lobby_key.h

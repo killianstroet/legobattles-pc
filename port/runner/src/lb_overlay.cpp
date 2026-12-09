@@ -92,7 +92,9 @@ extern "C" const char* lb_mods_dir(void);   /* lb_mods.cpp */
 #include <random>   /* docs/443: the player id */
 #include <set>      /* docs/443: the scores page's banned units */
 #include <mutex>    /* docs/413: the notice, set from the emulation thread */
+#include <map>      /* co-op fork: the build panel's icons */
 #include <thread>   /* docs/430: the update check's own thread */
+#include <zlib.h>   /* co-op fork: the auto-updater inflates the new exe */
 void lb_mapbrowser_draw(SDL_Renderer* renderer);   /* docs/431: lb_mapfetch.cpp */
 void lb_leveledit_draw(SDL_Renderer* renderer);    /* the level editor: lb_leveledit.cpp */
 void lb_unitlab_draw(SDL_Renderer* renderer);      /* Balance > Custom units: lb_unitlab.cpp */
@@ -104,9 +106,11 @@ bool lb_https_request(const std::string& host, int port, const std::string& meth
                       const std::string& path, const std::string& body,
                       std::string* reply, std::string* error);
 extern "C" int lb_demo_playing(void);   /* lb_demo.cpp */
-extern "C" void lb_quick_request(int action);   /* lb_patches.cpp */
+extern "C" void lb_quick_request(int action);
+extern "C" int lb_chop_active(void);   // co-op fork: lb_coop_hud.inc   /* lb_patches.cpp */
 extern "C" int lb_top_buttons(int* out, int max);   /* lb_patches.cpp, SG-0006 */
 extern "C" int lb_top_minimap(void);                /* lb_patches.cpp */
+extern "C" int lb_lobby_seats(void);                /* co-op: lb_coop_four.inc (2 story, 4 versus) */
 extern "C" int lb_top_occupants(void);              /* lb_patches.cpp */
 extern "C" int lb_rules_host_pace(void);           /* lb_teams.cpp, docs/459 */
 // docs/493: the LEGO Battles menu style (lb_skin.cpp).
@@ -214,18 +218,24 @@ struct Settings {
     // docs/415: online chat. Toasts for received messages, the swear filter
     // (chat and players' names), and the key that opens the chat box.
     bool chat_toasts = true;
-    bool swear_filter = true;
+    bool show_descriptions = true;   // co-op fork: the menu shows each setting's explanation
+    bool auto_repair = false;        // co-op fork: idle builders repair damaged buildings
+    bool swear_filter = false;   // co-op fork (owner, 2026-12-09): off unless chosen
     int chat_key = SDL_SCANCODE_T;
     int swap_key = 0;             // SG-0012: swap the two screens; 0 = unbound
     // SG-0049: the battle shortcuts' keys (scancodes; 0 = unbound): items 1-9,
     // Deselect, the blue menu, the second (red/yellow/white) menu.
-    int quick_bind[12] = {SDL_SCANCODE_1, SDL_SCANCODE_2, SDL_SCANCODE_3, SDL_SCANCODE_4,
+    // co-op fork (ROADMAP §12): 12 Attack (the next click picks the target),
+    // 13 Retire the selection (pressed twice: it deletes them), 14 Unload All,
+    // 15 Chop the trees around the selection (2026-12-09, C).
+    int quick_bind[16] = {SDL_SCANCODE_1, SDL_SCANCODE_2, SDL_SCANCODE_3, SDL_SCANCODE_4,
                           SDL_SCANCODE_5, SDL_SCANCODE_6, SDL_SCANCODE_7, SDL_SCANCODE_8,
-                          SDL_SCANCODE_9, SDL_SCANCODE_SPACE, SDL_SCANCODE_B, 0};
+                          SDL_SCANCODE_9, SDL_SCANCODE_SPACE, SDL_SCANCODE_B, 0,
+                          SDL_SCANCODE_F, SDL_SCANCODE_DELETE, SDL_SCANCODE_U, SDL_SCANCODE_C};
     // SG-0074: each shortcut's mouse button too (SDL button numbers 2..5:
     // middle, right, Mouse 4, Mouse 5; 0 = none). Right-click deselects,
     // Mouse 5 opens the blue menu and Mouse 4 the second one, as before.
-    int quick_mouse[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, SDL_BUTTON_RIGHT, SDL_BUTTON_X2, SDL_BUTTON_X1};
+    int quick_mouse[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, SDL_BUTTON_RIGHT, SDL_BUTTON_X2, SDL_BUTTON_X1, 0, 0, 0, 0};
     int force_tileset = 0;
     // docs/383: Space and right-click deselect,
     // Mouse 5 opens the blue brick menu and Mouse 4 the red/yellow/white one.
@@ -400,6 +410,14 @@ bool card_tint = false;
     // SG-0102 (docs/480): studs credited to the profile for a won Free Play
     // battle (0 off, the default). Offline, not spectated, no cheat on.
     int  free_play_win_studs = 0;
+    // co-op fork: the main window's minimap size, a whole multiple of its 96 px
+    // (1..4); 0 = by window height (1x per 540 rows). The mouse wheel over it changes it.
+    int  hud_map_scale = 0;
+    // co-op fork: the game window: 0 windowed, 1 borderless full screen (the
+    // desktop's resolution, quick to switch away from), 2 full screen (exclusive).
+    // Alt+Enter or F11 switch between windowed and the last full-screen kind.
+    int  window_mode = 0;
+    int  window_mode_full = 1;
     // SG-0081 (docs/483): the start the player's army takes in Free Play,
     // 0 Automatic (the game's own deal, the default) or start 1..4.
     int  start_position = 0;
@@ -607,6 +625,13 @@ bool card_tint = false;
     bool auto_browse = true;
     // docs/405: ask the router to forward the port (UPnP) when hosting.
     bool upnp = true;
+    // co-op fork (2026-12-08): after an online match, send this session's log
+    // to the owner's lobby server (POST /match_log, kept 30 days), so a match's
+    // problems can be read without asking for the file. Off by default.
+    bool send_match_logs = false;
+    // co-op fork: look for a newer build on our lobby server at startup and
+    // offer it at the title screen (the auto-updater).
+    bool coop_update_check = true;
     // DELIBERATELY NOT PERSISTED, and this is the only field of this struct
     // that is not. Saying so here so a future sweep does not read the gap as
     // an oversight and "fix" it.
@@ -632,6 +657,197 @@ bool card_tint = false;
     char room_code[8] = "";
 };
 Settings g_set;
+
+// CO-OP FORK, PRIVATE MODE (off unless LB_PRIVATE_SERVERS=1): the build talks
+// to none of the public port's services -- not its lobby servers (lbserver /
+// lbfallback.viosarcade.xyz, and king.legobattles.win through "Both"), which
+// list lobbies, relay, post match pictures and scores to their Discord log;
+// not its GitHub releases (the update check, auto-update); and it sets no
+// Discord status or invites. Online play is by address (Join by address, or
+// LB_MP_PEER / LB_MP_LISTEN). The lobby server is pointed at a dead local
+// address, as the private launchers always did: every request fails at once
+// and nothing leaves this PC. Applied after the settings load and every frame,
+// so neither a saved settings file nor a click turns any of it back on.
+// Without LB_PRIVATE_SERVERS=1 the stock behaviour stands (the public lobby
+// servers, as upstream). LB_MASTER=host:port still picks a server of one's own.
+bool lb_private_mode(void) {
+    static const bool priv = [] {
+        const char* v = std::getenv("LB_PRIVATE_SERVERS");
+        return v && v[0] == '1';
+    }();
+    return priv;
+}
+// LB_MASTER=host:port, a server of one's own: its host, or "" when the
+// variable is absent or malformed (Sol, batch 15: a malformed one must not
+// leave a public server in place).
+const std::string& lb_master_env_host(void) {
+    static const std::string host = [] {
+        const char* x = std::getenv("LB_MASTER");
+        const char* c = x ? std::strchr(x, ':') : nullptr;
+        if (!x || !c || c == x || !c[1] || std::strlen(c + 1) > 5) return std::string();
+        for (const char* d = c + 1; *d; ++d)
+            if (*d < '0' || *d > '9') return std::string();   // Sol, batch 16: "9junk"
+        const long port = std::strtol(c + 1, nullptr, 10);
+        return (port >= 1 && port <= 65535) ? std::string(x, (size_t)(c - x)) : std::string();
+    }();
+    return host;
+}
+// AN OWN LOBBY SERVER (optional): the public port's Worker code deployed as
+// services/coop-lobby on your own Cloudflare account. Its host name comes from
+// the build (-DLB_OWN_LOBBY="name.workers.dev") or LB_COOP_LOBBY_HOST at run
+// time; none is set by default, and then the own-server features (its lobby
+// list in private mode, the co-op auto-updater, match log upload) are off.
+// Plain HTTP on 80, as the client and its relay speak. LB_COOP_LOBBY=0 turns
+// it off.
+#ifndef LB_OWN_LOBBY
+#define LB_OWN_LOBBY ""
+#endif
+const char* own_lobby_host(void) {
+    static const char* h = [] {
+        const char* v = std::getenv("LB_COOP_LOBBY_HOST");
+        return (v && *v) ? v : LB_OWN_LOBBY;
+    }();
+    return h;
+}
+}  // namespace
+extern "C" const char* lb_lobby_key_for(const char* host);   // below
+namespace {
+bool lb_own_lobby_on(void) {
+    static const bool off = [] {
+        const char* v = std::getenv("LB_COOP_LOBBY");
+        return v && v[0] == '0';
+    }();
+    return !off && own_lobby_host()[0] != 0;
+}
+void lb_private_enforce(void) {
+    if (!lb_private_mode()) return;
+    static bool told = false;
+    if (lb_master_env_host().empty()) {
+        const char* want = lb_own_lobby_on() ? own_lobby_host() : "127.0.0.1";
+        const int want_port = lb_own_lobby_on() ? 80 : 9;
+        if (std::strcmp(g_set.master_host, want) != 0 || g_set.master_port != want_port) {
+            std::snprintf(g_set.master_host, sizeof g_set.master_host, "%s", want);
+            g_set.master_port = want_port;
+        }
+        g_set.master_https = false;
+    }
+    g_set.master_both = false;
+    g_set.update_check = false;
+    g_set.auto_update = false;
+    g_set.discord_status = false;
+    g_set.discord_invites = false;
+    // With our own lobby server the game advertises and browses there as it
+    // did on the public one (lobby list, hole punching, relay). Without it,
+    // nothing to advertise to or browse. UPnP stays off either way: its
+    // router discovery runs outside the guard below (Sol, batch 16).
+    // fetch_maps is NOT touched: it also governs receiving a missing map from
+    // the friend's host (lb_maptx.cpp); the archive lookup it tries first is
+    // refused by the guard and the host is asked instead.
+    // Set both ways: an earlier private build saved them off in settings.json
+    // (2026-11-21: the host then never announced to our server).
+    g_set.auto_advertise = lb_own_lobby_on();
+    g_set.auto_browse = lb_own_lobby_on();
+    g_set.upnp = false;
+    if (!told) {
+        told = true;
+        std::fprintf(stderr, "[lb_private] private build: no public lobby servers, no update check, "
+                     "no Discord status, no UPnP; connections only to this PC, home networks, "
+                     "Tailscale%s (LB_PUBLIC_SERVERS=1 to allow)\n",
+                     lb_own_lobby_on() ? " and the own lobby server (+ Cloudflare STUN)" : "");
+        if (lb_own_lobby_on())
+            std::fprintf(stderr, "[lb_private] lobby server key: %s\n",
+                         *lb_lobby_key_for(own_lobby_host()) ? "built in" : "MISSING (online lobbies will not answer)");
+        std::fflush(stderr);
+    }
+    // A host is reached by address: the bridge listens on the network as
+    // soon as local wireless is up (what announcing to a lobby server, or
+    // LB_MP_LISTEN, did before).
+    static bool listening = false;
+    if (!listening && lb_net_wireless_port()) {
+        listening = true;
+        lb_net_listen_for_address_join();
+        std::fprintf(stderr, "[lb_private] listening for a join by address on UDP %u\n",
+                     (unsigned)lb_net_wireless_port());
+        std::fflush(stderr);
+    }
+}
+
+}  // namespace
+
+// THE PRIVATE BUILD'S NETWORK GUARD (Sol, batch 15: guard the entry points,
+// not only the settings). Every port-side connection -- HTTP and HTTPS
+// requests and downloads (lb_net.cpp, lb_https.cpp), the relay
+// (lb_relay.cpp), STUN (lb_net.cpp) -- asks this first. Allowed: a dotted
+// IPv4 literal on this PC (127/8), a home network (10/8, 172.16/12,
+// 192.168/16, 169.254/16) or Tailscale's range (100.64/10), "localhost", and
+// the host named by a well-formed LB_MASTER. Anything else is refused BEFORE
+// any name lookup, so not even a DNS query names it. The friend link itself
+// (the wireless bridge's UDP to a typed address) is not a service request
+// and does not pass here.
+extern "C" int lb_private_net_mode(void) { return lb_private_mode() ? 1 : 0; }
+extern "C" int lb_private_net_allowed(const char* host) {
+    if (!lb_private_mode()) return 1;
+    if (!host || !*host) return 0;
+    if (!lb_master_env_host().empty() && lb_master_env_host() == host) return 1;
+    if (std::strcmp(host, "localhost") == 0) return 1;
+    // Our own lobby server, and Cloudflare's STUN, which runs it anyway (the
+    // public address hole punching needs); Google's STUN stays refused.
+    if (lb_own_lobby_on() &&
+        (std::strcmp(host, own_lobby_host()) == 0 || std::strcmp(host, "stun.cloudflare.com") == 0))
+        return 1;
+    // A strict canonical dotted IPv4: four groups of 1-3 digits, no sign, no
+    // space, no leading zero (Windows reads "010.8.8.8" as octal, 8.8.8.8:
+    // Sol, batch 16), each 0..255 -- the same address the socket will use.
+    unsigned v[4] = {0, 0, 0, 0};
+    bool literal = true;
+    {
+        const char* q = host;
+        for (int i = 0; i < 4 && literal; ++i) {
+            int digits = 0;
+            unsigned n = 0;
+            const char* first = q;
+            while (*q >= '0' && *q <= '9' && digits < 4) { n = n * 10u + (unsigned)(*q - '0'); ++q; ++digits; }
+            if (digits == 0 || digits > 3 || n > 255 || (digits > 1 && *first == '0')) literal = false;
+            v[i] = n;
+            if (i < 3) { if (*q == '.') ++q; else literal = false; }
+        }
+        if (*q) literal = false;
+    }
+    bool ok = false;
+    if (literal) {
+        ok = v[0] == 127 || v[0] == 10 || (v[0] == 172 && v[1] >= 16 && v[1] < 32) ||
+             (v[0] == 192 && v[1] == 168) || (v[0] == 169 && v[1] == 254) ||
+             (v[0] == 100 && v[1] >= 64 && v[1] < 128);
+    }
+    if (!ok) {
+        static std::atomic<int> said{0};   // asked from several worker threads
+        if (said.fetch_add(1, std::memory_order_relaxed) < 50) {
+            std::fprintf(stderr, "[lb_private] BLOCKED a connection to %s (private build)\n", host);
+            std::fflush(stderr);
+        }
+    }
+    return ok ? 1 : 0;
+}
+
+// CO-OP FORK: the lobby server's shared key (services/coop-lobby checks it on
+// every request but /health, secret LOBBY_KEY). It comes from lb_coop_lobby_key.h,
+// which is never committed; without that file the build sends no key and our
+// server answers nothing. Only our own lobby server (or the host LB_MASTER
+// names, for a local test Worker) is given it.
+#if __has_include("lb_coop_lobby_key.h")
+#include "lb_coop_lobby_key.h"
+#endif
+#ifndef LB_LOBBY_KEY
+#define LB_LOBBY_KEY ""
+#endif
+extern "C" const char* lb_lobby_key_for(const char* host) {
+    if (!host || !*host || !*LB_LOBBY_KEY) return "";
+    if (lb_own_lobby_on() && std::strcmp(host, own_lobby_host()) == 0) return LB_LOBBY_KEY;
+    if (!lb_master_env_host().empty() && lb_master_env_host() == host) return LB_LOBBY_KEY;
+    return "";
+}
+
+namespace {
 
 // The name this machine advertises: the loaded profile's when asked for and
 // when there is one, otherwise the typed one.
@@ -796,6 +1012,10 @@ static std::string settings_text() {
                   g_set.res3d); o += buf;   // docs/434
     std::snprintf(buf, sizeof buf, "  \"chat_toasts\": %s,\n",
                   g_set.chat_toasts ? "true" : "false"); o += buf;   // docs/415
+    std::snprintf(buf, sizeof buf, "  \"show_descriptions\": %s,\n",
+                  g_set.show_descriptions ? "true" : "false"); o += buf;   // co-op fork
+    std::snprintf(buf, sizeof buf, "  \"auto_repair\": %s,\n",
+                  g_set.auto_repair ? "true" : "false"); o += buf;   // co-op fork
     std::snprintf(buf, sizeof buf, "  \"swear_filter\": %s,\n",
                   g_set.swear_filter ? "true" : "false"); o += buf;   // docs/415
     std::snprintf(buf, sizeof buf, "  \"chat_key\": %d,\n",
@@ -804,10 +1024,10 @@ static std::string settings_text() {
                   g_set.swap_key); o += buf;   // SG-0012
     {   // SG-0049
         std::string q;
-        for (int i = 0; i < 12; ++i) q += (i ? "," : "") + std::to_string(g_set.quick_bind[i]);
+        for (int i = 0; i < 16; ++i) q += (i ? "," : "") + std::to_string(g_set.quick_bind[i]);
         o += "  \"quick_bind\": \"" + q + "\",\n";
         std::string m;   // SG-0074
-        for (int i = 0; i < 12; ++i) m += (i ? "," : "") + std::to_string(g_set.quick_mouse[i]);
+        for (int i = 0; i < 16; ++i) m += (i ? "," : "") + std::to_string(g_set.quick_mouse[i]);
         o += "  \"quick_mouse\": \"" + m + "\",\n";
     }
     std::snprintf(buf, sizeof buf, "  \"force_tileset\": %d,\n",
@@ -926,6 +1146,9 @@ static std::string settings_text() {
                   g_set.creature_unlock[2], g_set.creature_unlock[3]); o += buf;   // SG-0098
     std::snprintf(buf, sizeof buf, "  \"free_play_win_studs\": %d,\n",
                   g_set.free_play_win_studs); o += buf;                            // SG-0102
+    std::snprintf(buf, sizeof buf, "  \"hud_map_scale\": %d,\n", g_set.hud_map_scale); o += buf;   // co-op fork
+    std::snprintf(buf, sizeof buf, "  \"window_mode\": %d,\n", g_set.window_mode); o += buf;       // co-op fork
+    std::snprintf(buf, sizeof buf, "  \"window_mode_full\": %d,\n", g_set.window_mode_full); o += buf;
     std::snprintf(buf, sizeof buf, "  \"start_position\": %d,\n",
                   g_set.start_position); o += buf;                                 // SG-0081
     json_put_str(o, "random_army_bans", g_set.random_army_bans, true);             // SG-0104
@@ -1057,6 +1280,10 @@ static std::string settings_text() {
                   g_set.auto_browse ? "true" : "false"); o += buf;
     std::snprintf(buf, sizeof buf, "  \"upnp\": %s,\n",
                   g_set.upnp ? "true" : "false"); o += buf;
+    std::snprintf(buf, sizeof buf, "  \"send_match_logs\": %s,\n",
+                  g_set.send_match_logs ? "true" : "false"); o += buf;   // co-op fork
+    std::snprintf(buf, sizeof buf, "  \"coop_update_check\": %s,\n",
+                  g_set.coop_update_check ? "true" : "false"); o += buf;   // co-op fork
     json_put_str(o, "master_host", g_set.master_host, true);
     json_put_str(o, "unit_author", g_set.unit_author, true);   // SG-0118
     std::snprintf(buf, sizeof buf, "  \"master_both\": %s,\n",
@@ -1167,7 +1394,16 @@ extern "C" void lb_settings_load(void) {
     json_get_int(s, "res3d", &g_set.res3d);   // docs/434
     if (g_set.res3d < 0 || g_set.res3d > 3) g_set.res3d = 0;
     json_get_bool(s, "chat_toasts", &g_set.chat_toasts);       // docs/415
+    json_get_bool(s, "show_descriptions", &g_set.show_descriptions);   // co-op fork
+    json_get_bool(s, "auto_repair", &g_set.auto_repair);               // co-op fork
     json_get_bool(s, "swear_filter", &g_set.swear_filter);     // docs/415
+    // co-op fork (2026-12-09): the filter used to start on. A file saved before
+    // this build (it has no "show_descriptions") holds that old default, not a
+    // choice: it starts off once; saved again, the player's choice stands.
+    if (!json_find(s, "show_descriptions") && g_set.swear_filter) {
+        g_set.swear_filter = false;
+        std::fprintf(stderr, "[lb_overlay] swear filter: off (it was on only as the old default)\n");
+    }
     json_get_int(s, "chat_key", &g_set.chat_key);              // docs/415
     if (g_set.chat_key <= 0 || g_set.chat_key >= SDL_NUM_SCANCODES)
         g_set.chat_key = SDL_SCANCODE_T;
@@ -1176,30 +1412,30 @@ extern "C" void lb_settings_load(void) {
     {   // SG-0049: "a,b,c,..." -- twelve scancodes; a short or bad list keeps the defaults
         char q[160] = "";
         json_get_str(s, "quick_bind", q, sizeof q);
-        int v[12], n = 0;
-        for (const char* c = q; *c && n < 12;) {
+        int v[16], n = 0;
+        for (const char* c = q; *c && n < 16;) {
             char* end = nullptr;
             const long x = std::strtol(c, &end, 10);
             if (end == c) break;
             v[n++] = (x >= 0 && x < SDL_NUM_SCANCODES) ? (int)x : 0;
             c = *end == ',' ? end + 1 : end;
         }
-        if (n == 12)
-            for (int i = 0; i < 12; ++i) g_set.quick_bind[i] = v[i];
+        if (n == 12 || n == 15 || n == 16)   // 12: before the co-op fork's three; 15: before Chop
+            for (int i = 0; i < n; ++i) g_set.quick_bind[i] = v[i];
     }
     {   // SG-0074: the shortcuts' mouse buttons, the same shape; 2..5 or 0
         char q[160] = "";
         json_get_str(s, "quick_mouse", q, sizeof q);
-        int v[12], n = 0;
-        for (const char* c = q; *c && n < 12;) {
+        int v[16], n = 0;
+        for (const char* c = q; *c && n < 16;) {
             char* end = nullptr;
             const long x = std::strtol(c, &end, 10);
             if (end == c) break;
             v[n++] = (x >= SDL_BUTTON_MIDDLE && x <= SDL_BUTTON_X2) ? (int)x : 0;
             c = *end == ',' ? end + 1 : end;
         }
-        if (n == 12)
-            for (int i = 0; i < 12; ++i) g_set.quick_mouse[i] = v[i];
+        if (n == 12 || n == 15 || n == 16)
+            for (int i = 0; i < n; ++i) g_set.quick_mouse[i] = v[i];
     }
     if (g_set.mod_palette < 0 || g_set.mod_palette > 4) g_set.mod_palette = 0;
     if (g_set.force_tileset < 0 || g_set.force_tileset > 4) g_set.force_tileset = 0;
@@ -1273,6 +1509,12 @@ extern "C" void lb_settings_load(void) {
     for (int& u : g_set.creature_unlock)
         if (u < 0 || u > 181) u = 0;   // a stock unit (the getter refuses a creature)
     json_get_int(s, "free_play_win_studs", &g_set.free_play_win_studs);   // SG-0102
+    json_get_int(s, "hud_map_scale", &g_set.hud_map_scale);               // co-op fork
+    json_get_int(s, "window_mode", &g_set.window_mode);                   // co-op fork
+    json_get_int(s, "window_mode_full", &g_set.window_mode_full);
+    g_set.window_mode = std::max(0, std::min(2, g_set.window_mode));
+    g_set.window_mode_full = g_set.window_mode_full == 2 ? 2 : 1;
+    g_set.hud_map_scale = std::max(0, std::min(4, g_set.hud_map_scale));
     g_set.free_play_win_studs = std::max(0, std::min(10000, g_set.free_play_win_studs));
     json_get_int(s, "start_position", &g_set.start_position);             // SG-0081
     if (g_set.start_position < 0 || g_set.start_position > 4) g_set.start_position = 0;
@@ -1395,6 +1637,7 @@ extern "C" void lb_settings_load(void) {
     if (!g_set.master_choice && g_set.master_port == 80 &&
         std::strcmp(g_set.master_host, "lbserver.viosarcade.xyz") == 0)
         g_set.master_both = true;
+    lb_private_enforce();   // co-op fork: no public servers
     json_get_str(s, "player_name", g_set.player_name, sizeof g_set.player_name);
     {   // docs/404
         static char bal[32768];
@@ -1412,6 +1655,8 @@ extern "C" void lb_settings_load(void) {
     json_get_bool(s, "auto_advertise", &g_set.auto_advertise);
     json_get_bool(s, "auto_browse", &g_set.auto_browse);
     json_get_bool(s, "upnp", &g_set.upnp);   // docs/405, default on
+    json_get_bool(s, "send_match_logs", &g_set.send_match_logs);   // co-op fork, default off
+    json_get_bool(s, "coop_update_check", &g_set.coop_update_check);   // co-op fork, default on
 
     // Clamp anything a hand-edited file could put out of range.
     if (g_ui_scale < 0.75f || g_ui_scale > 3.0f) g_ui_scale = 1.0f;
@@ -1462,7 +1707,22 @@ const char* g_search_focus = nullptr;
 int g_search_focus_frames = 0;
 bool g_search_scroll = false;
 
+void help_mark_search();
+void help_describe(const char* text);
+// co-op fork (2026-12-09, the menu rework): a setting's explanation is shown
+// under it in grey (its first sentence; the whole text stays the tooltip),
+// unless "Show descriptions" is off. Inside a table, and where the next
+// control shares the line (help_tip), only the tooltip.
 void help(const char* text) {
+    help_mark_search();
+    ImGui::SetItemTooltip("%s", text);
+    help_describe(text);
+}
+void help_tip(const char* text) {
+    help_mark_search();
+    ImGui::SetItemTooltip("%s", text);
+}
+void help_mark_search() {
     if (g_search_focus_frames > 0 && g_search_focus && ImGui::GetItemID() == ImGui::GetID(g_search_focus)) {
         const ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
         if (g_search_scroll) {
@@ -1473,7 +1733,6 @@ void help(const char* text) {
         ImGui::GetWindowDrawList()->AddRect(ImVec2(a.x - 5.0f, a.y - 3.0f), ImVec2(b.x + 5.0f, b.y + 3.0f),
                                             IM_COL32(255, 210, 60, alpha), 4.0f, 0, 3.0f);
     }
-    ImGui::SetItemTooltip("%s", text);
 }
 
 // KEEP A PANEL INSIDE THE WINDOW.
@@ -1572,7 +1831,8 @@ const KeyAction kActions[] = {
     {"B",      "b",      1u << 1,  SDL_SCANCODE_X,         SDL_CONTROLLER_BUTTON_B},
     // docs/396: X, Y and R moved off S, A and W, which are the camera's
     // W/A/S/D aliases for the D-pad (lb_binding_key_bit).
-    {"X",      "x",      1u << 10, SDL_SCANCODE_C,         SDL_CONTROLLER_BUTTON_X},
+    // co-op fork (2026-12-09): X moved from C to G; C chops trees (shortcut 16).
+    {"X",      "x",      1u << 10, SDL_SCANCODE_G,         SDL_CONTROLLER_BUTTON_X},
     {"Y",      "y",      1u << 11, SDL_SCANCODE_V,         SDL_CONTROLLER_BUTTON_Y},
     {"L",      "l",      1u << 9,  SDL_SCANCODE_Q,         SDL_CONTROLLER_BUTTON_LEFTSHOULDER},
     {"R",      "r",      1u << 8,  SDL_SCANCODE_E,         SDL_CONTROLLER_BUTTON_RIGHTSHOULDER},
@@ -1632,6 +1892,14 @@ void bindings_init_once() {
         g_binding[ir] = kActions[ir].default_scancode;
         std::fprintf(stderr, "[lb_overlay] bindings: X/Y/R moved from S/A/W to "
                              "C/V/E; W/A/S/D now move the camera\n");
+    }
+    // co-op fork (2026-12-09): X on its old default C, while the Chop shortcut
+    // is on C too (its default): X goes to its new default G, so C chops.
+    // A player who rebinds either afterwards keeps their choice.
+    if (ix >= 0 && g_binding[ix] == SDL_SCANCODE_C && g_set.quick_bind[15] == SDL_SCANCODE_C) {
+        g_binding[ix] = kActions[ix].default_scancode;
+        std::fprintf(stderr, "[lb_overlay] bindings: the DS X button moved from C to G; "
+                             "C chops trees (Input, Shortcut keys)\n");
     }
 }
 
@@ -1772,6 +2040,31 @@ void tab_end() {
     if (!g_menu_id) ImGui::EndTabItem();
 }
 
+// co-op fork (the menu rework): the first sentence of a help text, on one
+// paragraph, in grey under the setting it explains.
+void help_describe(const char* text) {
+    if (!g_set.show_descriptions || !g_menu_id || !text || !text[0]) return;
+    if (ImGui::TableGetColumnCount() > 0) return;   // inside a table: tooltip only
+    std::string d;
+    for (const char* p = text; *p; ++p) {
+        const char c = *p == '\n' ? ' ' : *p;
+        if (c == ' ' && !d.empty() && d.back() == ' ') continue;
+        d.push_back(c);
+        if ((c == '.' || c == '!' || c == '?') && (p[1] == ' ' || p[1] == '\n' || p[1] == 0) && d.size() >= 12) break;
+    }
+    while (!d.empty() && d.back() == ' ') d.pop_back();
+    if (d.empty()) return;
+    const float indent = 26.0f * g_ui_scale;
+    const float wrap = std::min(ImGui::GetContentRegionAvail().x, 640.0f * g_ui_scale);
+    ImGui::Indent(indent);
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.62f, 0.66f, 0.78f, 1.0f));
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + wrap - indent);
+    ImGui::TextUnformatted(d.c_str());
+    ImGui::PopTextWrapPos();
+    ImGui::PopStyleColor();
+    ImGui::Unindent(indent);
+}
+
 // docs/427: one or two plain lines at the top of a page: what it does, how to
 // use it, and whether it reaches online play or stays on this machine.
 void guide(const char* text) {
@@ -1783,6 +2076,18 @@ void guide(const char* text) {
 
 void tab_display() {
     if (!tab_begin("Display")) return;
+
+    {   // co-op fork: windowed / borderless / full screen
+        static const char* const kModes[3] = {"Windowed", "Borderless full screen", "Full screen"};
+        ImGui::SetNextItemWidth(220.0f * g_ui_scale);
+        if (ImGui::Combo("Window", &g_set.window_mode, kModes, 3) && g_set.window_mode > 0)
+            g_set.window_mode_full = g_set.window_mode;
+        help("Borderless full screen covers the screen at the desktop's resolution\n"
+             "and switches away (Alt+Tab) instantly. Full screen takes the screen\n"
+             "for the game alone. Alt+Enter or F11 switch between windowed and the\n"
+             "last full-screen kind.");
+        ImGui::Separator();
+    }
 
     int mode = g_set.enhanced ? 0 : 1;
     ImGui::RadioButton("Enhanced", &mode, 0);
@@ -1856,14 +2161,16 @@ void tab_display() {
     // any corner of its model's box is in sight, so one standing in the fog
     // shows through it.
     ImGui::Checkbox("Hide Enemy Specials in Fog", &g_set.hide_fogged_specials);
-    help("The game draws another army's ships, siege and special units when any\n"
+    help("Hides other armies' ships, siege and special units while they stand in the fog.\n"
+         "The game draws another army's ships, siege and special units when any\n"
          "part of the model is near ground you can see, so they show through the\n"
          "fog. On, one is drawn only when the ground it stands on is in sight,\n"
          "as for every other unit. Off, as on the DS. Only you see it.");
     badge(WIRED);
     // docs/479: the DS has 33 unit sprite slots; a big match can want more.
     ImGui::Checkbox("Larger Sprite Pool", &g_set.big_sprite_pool);
-    help("The DS has room for 33 unit sprite sheets. With three armies, creatures\n"
+    help("Gives every unit its own pictures in big matches, so none is drawn with another unit's look.\n"
+         "The DS has room for 33 unit sprite sheets. With three armies, creatures\n"
          "or custom units a match can need more, and the game then drew the units\n"
          "that did not fit with another unit's sprites. On, every sheet gets a slot\n"
          "of its own, and 3D units (transports, specials) get 24 model slots\n"
@@ -2012,7 +2319,8 @@ void tab_display() {
     // plays at the pacing it was recorded with, whatever this says.
     // BR-0089: off is pace 21, the cartridge's rule on a clock calibrated to
     // a melonDS stopwatch (get_ms_override); the raw clock ran ~30% fast.
-    help("On: smooth, even game steps, 30 a second.\n"
+    help("Runs the game in smooth, even steps of 30 a second.\n"
+         "On: smooth, even game steps, 30 a second.\n"
          "Off: the cartridge's own uneven steps, at about the pace\n"
          "melonDS plays at (units build and move about 6% faster).\n"
          "Online, everyone plays at the host's choice.");
@@ -2174,22 +2482,32 @@ void tab_enhancements() {
     }
     ImGui::Separator();
 
+    // co-op fork (2026-12-09): lb_coop_hud.inc, coop_repair_tick.
+    ImGui::Checkbox("Builders repair damaged buildings by themselves", &g_set.auto_repair);
+    help("Your idle builders walk to the nearest damaged building of yours (up to 15 tiles away)\n"
+         "and repair it, two builders per building at most. Builders you are using are left alone.\n"
+         "Your own setting; online it gives only your own builders orders.");
+    ImGui::Separator();
+
     // docs/406: FUN_0208A5C0 freed a dead hero's build record from the army
     // list instead of the hero's, so the AI's second hero was its last.
     ImGui::Checkbox("The AI Rebuilds Its Hero Every Time", &g_set.ai_hero_rebuild);
-    help("Normally the computer rebuilds its hero only once. On, it\n"
+    help("The computer rebuilds its hero every time it falls.\n"
+         "Normally the computer rebuilds its hero only once. On, it\n"
          "rebuilds it after every death. Free Play only.");
     badge(WIRED);
     // SG-0032 (docs/444): the AI's mine want never passes 1 and its bridge cap is 1 or 2.
     ImGui::Checkbox("The AI Builds More Mines And Bridges", &g_set.ai_more_mines);
-    help("Normally the computer builds one mine and one or two bridges.\n"
+    help("The computer builds more mines and bridges.\n"
+         "Normally the computer builds one mine and one or two bridges.\n"
          "On, it builds a mine at every free mine spot it can reach and up\n"
          "to three bridges. Free Play only.");
     badge(WIRED);
     // SG-0071 (docs/464): the bridge planner returns at once on a map with
     // fewer than five land regions, and builds the first bridge only.
     ImGui::Checkbox("The AI Builds Bridges On Any Map", &g_set.ai_bridges);
-    help("Normally the computer builds bridges only on maps that cut the\n"
+    help("The computer builds bridges on any map when it needs one.\n"
+         "Normally the computer builds bridges only on maps that cut the\n"
          "land into five or more pieces, and then only when it needs one.\n"
          "On, it also bridges maps that do not need transports, once it\n"
          "has the builders, and keeps going up to eight bridges. Free\n"
@@ -2198,7 +2516,8 @@ void tab_enhancements() {
     // SG-0078 (docs/471): the AI's shipyard needs a group-6 build site; seven
     // stock Free Play maps with water have none.
     ImGui::Checkbox("The AI Builds Shipyards On Any Map", &g_set.ai_shipyards);
-    help("The computer builds a shipyard only at the map's own AI build\n"
+    help("The computer can build a shipyard on any map with water.\n"
+         "The computer builds a shipyard only at the map's own AI build\n"
          "sites, and some maps with water have none, so armies whose\n"
          "special units are boats (Clipper, Brickbeard's Bounty, ...)\n"
          "never field them there. On, such a map gets build sites beside\n"
@@ -2207,7 +2526,8 @@ void tab_enhancements() {
     // BR-0070 (docs/472): the tower-upgrade planner FUN_02095FE4 orders the
     // nearest tower again while it is still upgrading, which cancels it.
     ImGui::Checkbox("The AI Finishes Tower Upgrades", &g_set.ai_finish_upgrades);
-    help("The computer keeps choosing the same tower to upgrade, and a\n"
+    help("The computer finishes a tower upgrade before it starts another.\n"
+         "The computer keeps choosing the same tower to upgrade, and a\n"
          "new order cancels the upgrade already running, so long upgrades\n"
          "(Tower III, more so in FunLite2) rarely finish. On, a tower that\n"
          "is already upgrading is left alone until it is done. Free Play\n"
@@ -2216,14 +2536,16 @@ void tab_enhancements() {
     // SG-0089 (docs/472): FUN_02094758 retires a bridge nobody has touched
     // for 2200 ticks, every 2200 ticks.
     ImGui::Checkbox("The AI Keeps Its Bridges", &g_set.ai_keep_bridges);
-    help("Normally the computer retires a bridge that has stood unused for\n"
+    help("The computer keeps its bridges instead of retiring unused ones.\n"
+         "Normally the computer retires a bridge that has stood unused for\n"
          "a while, even one it needs to reach you. On, it never retires a\n"
          "bridge. Free Play only.");
     badge(WIRED);
     // SG-0090 (docs/472): the bridge builder FUN_02095470 returns at once on
     // a map with fewer than five AI build sites, need or no need.
     ImGui::Checkbox("The AI Bridges When It Is Stuck", &g_set.ai_stuck_bridges);
-    help("When the computer keeps failing to reach the places it wants to\n"
+    help("The computer builds a bridge when it keeps failing to reach its goal.\n"
+         "When the computer keeps failing to reach the places it wants to\n"
          "build or attack, it builds a bridge at the free bridge spot\n"
          "nearest its goal, but only on maps with many AI build sites. On,\n"
          "it does this on every map, up to three bridges. It still bridges\n"
@@ -2234,7 +2556,8 @@ void tab_enhancements() {
     // on spec on maps with many AI build sites; it moves only when a squad
     // cannot walk to its goal, and it takes one of the four special slots.
     ImGui::Checkbox("The AI Builds Transports Only When Needed", &g_set.ai_transports_on_request);
-    help("Normally the computer builds a transport on maps with many AI\n"
+    help("The computer builds transports only on maps where it needs them.\n"
+         "Normally the computer builds a transport on maps with many AI\n"
          "build sites even when it can walk everywhere, and the transport\n"
          "then sits idle, using one of its special unit slots. On, it\n"
          "builds a transport only when it needs to cross water, and uses\n"
@@ -2245,7 +2568,8 @@ void tab_enhancements() {
     // processor, and the whole game slows down (docs/475). The hottest
     // routines run as PC code, with the same results.
     ImGui::Checkbox("Native Game Logic", &g_set.native_logic);
-    help("Late in big battles the game needs more than the DS's processor\n"
+    help("Runs the busiest parts of the game as PC code, with the same results, so big battles keep normal speed.\n"
+         "Late in big battles the game needs more than the DS's processor\n"
          "and runs slower than normal speed. On, the busiest parts of the\n"
          "game's own logic run as PC code, with exactly the same results,\n"
          "so the game keeps its normal speed. Off, the DS's timing.\n"
@@ -2261,7 +2585,8 @@ void tab_enhancements() {
     badge(WIRED);
     // docs/484: the DS's ARM9 runs at 67 MHz; a PC can emulate a faster one.
     ImGui::Checkbox("Faster CPU", &g_set.faster_cpu);
-    help("In the biggest battles a DS's processor cannot keep up and the\n"
+    help("Speeds up the emulated processor in the biggest battles, so the game keeps normal speed.\n"
+         "In the biggest battles a DS's processor cannot keep up and the\n"
          "whole game slows down. With this on, the emulated processor\n"
          "speeds up as far as the battle needs (up to four times a DS's),\n"
          "so the game keeps its normal speed; smaller battles run on the\n"
@@ -2712,7 +3037,7 @@ void tab_balance_caps() {
             if (g_set.cap[i] > 255) g_set.cap[i] = 255;
         }
         if (i == 4)
-            help("Mill, Mine, Farm, Barracks, Vehicle Center and Shipyard.\n"
+            help_tip("Mill, Mine, Farm, Barracks, Vehicle Center and Shipyard.\n"
                  "Towers, Walls and Bridges have their own limits.");
         ImGui::SameLine();
         ImGui::TextDisabled("(shipped %d)", kShippedCap[i]);
@@ -3780,18 +4105,21 @@ void tab_input() {
     // docs/383/385: the battle shortcuts. Each runs the cartridge's own
     // callback for the button (lb_patches.cpp, view_update_override).
     ImGui::Checkbox("Battle shortcuts", &g_set.quick_keys);
-    help("Right-click also deselects. Mouse 5 (forward) opens the blue brick\n"
+    help("Keyboard and mouse shortcuts in battles. Change the keys under Shortcut keys.\n"
+         "Right-click also deselects. Mouse 5 (forward) opens the blue brick\n"
          "menu and Mouse 4 (back) the red, yellow or white one; change\n"
          "them under Shortcut keys.\n"
          "Item keys pick that item from the red, yellow or white brick menu\n"
          "(a building or spell, left to right); with Shift, items 10-18.\n"
          "The keypad's digits always work too. Keys bound to DS buttons keep\n"
          "working as those buttons.");
-    if (ImGui::TreeNode("Shortcut keys")) {   // SG-0049
-        static const char* const kQuickNames[12] = {
+    if (ImGui::TreeNodeEx("Shortcut keys", ImGuiTreeNodeFlags_DefaultOpen)) {   // SG-0049 (open: co-op fork)
+        static const char* const kQuickNames[16] = {
             "Item 1", "Item 2", "Item 3", "Item 4", "Item 5", "Item 6", "Item 7", "Item 8", "Item 9",
-            "Deselect", "Open blue menu", "Open red/yellow menu"};
-        for (int i = 0; i < 12; ++i) {
+            "Deselect", "Open blue menu", "Open red/yellow menu",
+            "Attack (then click the target)", "Retire selected units (press twice)", "Unload all (ships, transports)",
+            "Chop the trees around the selected units (on/off)"};
+        for (int i = 0; i < 16; ++i) {
             ImGui::PushID(i);
             const char* name = g_rebinding_quick == i ? "press a key..."
                                : g_set.quick_bind[i] ? SDL_GetScancodeName((SDL_Scancode)g_set.quick_bind[i])
@@ -3814,7 +4142,7 @@ void tab_input() {
         }
         if (ImGui::Button("Default keys")) {
             const Settings d;
-            for (int i = 0; i < 12; ++i) {
+            for (int i = 0; i < 16; ++i) {
                 g_set.quick_bind[i] = d.quick_bind[i];
                 g_set.quick_mouse[i] = d.quick_mouse[i];
             }
@@ -3826,12 +4154,14 @@ void tab_input() {
     }
     // SG-0027: pause and frame advance, for slow play and tool-assisted runs.
     ImGui::Checkbox("TAS controls", &g_set.tas_keys);
-    help("F5: pause or resume. F6 while paused: advance one frame.\n"
+    help("F5 pauses the game and F6 then steps it one frame at a time (offline only).\n"
+         "F5: pause or resume. F6 while paused: advance one frame.\n"
          "Offline only.");
     // BR-0041: Tab fast-forward inside a battle.
     ImGui::Checkbox("Hold Tab to fast-forward battles", &g_set.ff_battle);
     badge(WIRED);
-    help("Holding Tab used to speed up only the menus: in a battle the\n"
+    help("Holding Tab speeds battles up, not only menus (single player only).\n"
+         "Holding Tab used to speed up only the menus: in a battle the\n"
          "emulator was already the limit. Now it runs several game frames\n"
          "for each one drawn. Single-player only; ignored online and while\n"
          "a demo is recording or replaying, so nothing can go out of step.");
@@ -3843,7 +4173,8 @@ void tab_input() {
     ImGui::Checkbox("Number keys pick from the open blue menu", &g_set.quick_keys_blue);
     help("When the blue brick menu is open, 1-9 pick from it instead.");
     ImGui::Checkbox("Keep brick menus open when a unit dies", &g_set.tabs_stay_open);
-    help("An open blue, red or yellow brick menu used to close whenever a\n"
+    help("An open blue, red or yellow brick menu stays open when a selected unit dies.\n"
+         "An open blue, red or yellow brick menu used to close whenever a\n"
          "selected unit died. It now stays open while the units left in the\n"
          "selection still have items in it, and closes if they have none.\n"
          "Only changes your menu; nothing is sent to other players.");
@@ -3938,7 +4269,7 @@ void tab_input() {
     //
     // The touch screen is the mouse and is not rebindable: the main window is
     // the stylus by design.
-    help("Bindings save only when you press this.\n"
+    help_tip("Bindings save only when you press this.\n"
          "All other settings save automatically.");
     badge(WIRED);
     ImGui::SameLine();
@@ -3946,13 +4277,24 @@ void tab_input() {
     tab_end();
 }
 
+// co-op fork: the swear filter's word list (lb_chat.cpp) and opening a file (lb_filedlg.cpp).
+extern "C" int lb_swear_list_reload(void);
+extern "C" const char* lb_swear_list_path(void);
+extern "C" int lb_swear_list_text(char* out, int cap);
+extern "C" int lb_open_file(const char* utf8_path);
+extern "C" void lb_hud_hint(const char* text, Uint32 ms);
 void tab_multiplayer() {
     if (!tab_begin("Multiplayer")) return;
-    guide("Pick a server and how you connect. One player hosts; the others join from "
-          "the game's menu. Match the host's Both servers and fast link settings. "
-          "The relay kicks in if a direct link fails.");
+    if (lb_private_mode())
+        guide("Play with friends over the internet. One player hosts from the game's own Multiplayer "
+              "menu; the others join from the same menu. Everyone needs the same version (the game "
+              "updates itself at startup).");
+    else
+        guide("Pick a server and how you connect. One player hosts; the others join from "
+              "the game's menu. Match the host's Both servers and fast link settings. "
+              "The relay kicks in if a direct link fails.");
     ImGui::Checkbox("Lobby Shows the Current Map", &g_set.lobby_map_fix);
-    help("The game's lobby can keep showing the previous match's map until the\n"
+    help_tip("The game's lobby can keep showing the previous match's map until the\n"
          "host picks again. On: the label follows the lobby's map. Looks only.");
     badge(WIRED);
     ImGui::SameLine();
@@ -3964,7 +4306,8 @@ void tab_multiplayer() {
     // every spell's range (Far Reaching) read the machine's OWN cheat flags, so
     // two DSes with different cheats run the same command differently.
     ImGui::Checkbox("Prevent Phantom Ties", &g_set.phantom_guard);
-    help("A phantom tie is the two games of a match drifting apart. One cause\n"
+    help("Everyone plays with the host's cheats, so the two games of a match cannot drift apart.\n"
+         "A phantom tie is the two games of a match drifting apart. One cause\n"
          "is measured: spell stun length and range follow each machine's own\n"
          "cheats, so two players with different cheats see different fights.\n"
          "On (default): everyone plays the host's cheats. Off: each machine\n"
@@ -3973,6 +4316,17 @@ void tab_multiplayer() {
     if (lb_rules_host_flags() >= 0)
         ImGui::TextDisabled("In this lobby, the host's: %s", lb_phantom_guard_live() ? "On" : "Off");
 
+    // co-op fork (the menu rework): this fork always uses its own lobby server
+    // (lb_private_enforce), so the public servers' controls are not shown.
+    if (lb_private_mode()) {
+        ImGui::TextDisabled("Lobby server: our own (%s)", g_set.master_host);
+        ImGui::Checkbox("Rejoin after loading the host's content", &g_set.auto_rejoin);
+        help("When a host's custom units or maps arrive, the game resets to load them. On, it then\n"
+             "walks back to the same lobby and joins it by itself. Off, you join again by hand.");
+        ImGui::Checkbox("Fast online link", &g_set.fast_link);
+        help("Keeps online matches at full speed. Every player needs the same setting. Applies the\n"
+             "next time you host or join. Off uses the original DS wireless protocol.");
+    } else
     // docs/400: the known servers by name; Custom shows the fields.
     {
         struct Known { const char* label; const char* host; int port; };
@@ -4099,7 +4453,8 @@ void tab_multiplayer() {
 
     ImGui::Separator();
     ImGui::Checkbox("Use the save's profile name", &g_set.name_from_save);
-    help("Untick to use a different name online.");
+    help("Your save's name is your name online. Untick to type a different one.\n"
+         "Untick to use a different name online.");
     badge(WIRED);   // docs/396: seen in the host lobby
     if (g_set.name_from_save) {
         // Read-only mirror of the loaded profile. Not g_set.player_name, which
@@ -4123,7 +4478,8 @@ void tab_multiplayer() {
         help("Renames the loaded profile. Saved next time you reach the main menu.");
     }
     ImGui::InputText("Room code", g_set.room_code, IM_ARRAYSIZE(g_set.room_code));
-    help("Name is how an advertised lobby is listed.\n"
+    help("The code friends type in Join by code to find your lobby.\n"
+         "Name is how an advertised lobby is listed.\n"
          "Code is what Join by code looks up.");
     badge(WIRED);
 
@@ -4135,6 +4491,32 @@ void tab_multiplayer() {
     ImGui::Checkbox("Swear filter", &g_set.swear_filter);
     help("Replaces swear words in chat and player names with \"ziff\".\n"
          "Only changes what you see.");
+    {   // co-op fork (2026-12-09): the words, a text file beside the game (lb_chat.cpp)
+        static char words[8192];
+        static int nwords = -1;
+        if (nwords < 0) nwords = lb_swear_list_text(words, (int)sizeof words);
+        ImGui::Indent(26.0f * g_ui_scale);
+        ImGui::TextDisabled("Word list: %d entries, in \"swear words.txt\" beside the game", nwords);
+        if (ImGui::Button("Open the list")) {
+            if (!lb_open_file(lb_swear_list_path())) lb_hud_hint("Could not open the word list", 3000u);
+        }
+        help_tip("Opens the word list in your text editor. Change it, save it, then press Reload.\n"
+                 "Delete the file to get the default list back.");
+        ImGui::SameLine();
+        if (ImGui::Button("Reload")) {
+            lb_swear_list_reload();
+            nwords = lb_swear_list_text(words, (int)sizeof words);
+        }
+        help_tip("Reads the word list again after you changed it.");
+        if (ImGui::TreeNode("Show the words")) {
+            ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + std::min(ImGui::GetContentRegionAvail().x, 640.0f * g_ui_scale));
+            ImGui::TextUnformatted(words);
+            ImGui::PopTextWrapPos();
+            ImGui::TextDisabled("A word with * also matches inside longer words.");
+            ImGui::TreePop();
+        }
+        ImGui::Unindent(26.0f * g_ui_scale);
+    }
     {
         const char* key = g_rebinding_chat
                               ? "press a key..."
@@ -4148,12 +4530,27 @@ void tab_multiplayer() {
     badge(WIRED);   // docs/415: runs ch415a/b
 
     // The game's own screens drive the master server.
-    ImGui::SeparatorText("Master server");
+    ImGui::SeparatorText(lb_private_mode() ? "Lobby server" : "Master server");
     ImGui::Checkbox("Advertise when the game hosts", &g_set.auto_advertise);
-    help("Lists your lobby on the master server when you host from the\n"
+    help("Lists your lobby on the lobby server while you host from the game's menu.\n"
+         "Lists your lobby on the master server when you host from the\n"
          "game's menu. It comes off when the match starts or you leave.");
     badge(WIRED);   // docs/400: run t400b
     // docs/405
+    // co-op fork: the auto-updater (on Game > General in this fork's menu)
+    if (!lb_private_mode() && lb_own_lobby_on()) {
+        ImGui::Checkbox("Check for updates at startup", &g_set.coop_update_check);
+        help("Asks our lobby server for a newer version when the game starts and\n"
+             "offers it on the title screen. Updating keeps your saves and settings;\n"
+             "the previous version stays as LegoBattles.old.exe.");
+    }
+    // co-op fork: the match log upload (only with an own lobby server)
+    if (lb_own_lobby_on())
+    ImGui::Checkbox("Send my match logs after online games", &g_set.send_match_logs);
+    help("After each online match, this game's log (the game's own technical\n"
+         "lines, player names and the match) is sent to the co-op lobby server,\n"
+         "where the person who runs it can read it for 30 days. Nothing else\n"
+         "from this PC is sent.");
     ImGui::Checkbox("Open the port on my router when hosting (UPnP)", &g_set.upnp);
     help("Asks your router to open the game's port while you host. Some\n"
          "routers have UPnP off. Most connections work without it.");
@@ -4233,13 +4630,13 @@ void tab_multiplayer() {
         if (ImGui::Button("Advertise a lobby")) {
             lb_net_announce(g_set.master_host, g_set.master_port,
                             "LEGO Battles", mp_player_name(), "",
-                            (int)wp, 1, 3);
+                            (int)wp, 1, lb_lobby_seats());   // co-op fork: 2 story, 4 versus
         }
         ImGui::EndDisabled();
     }
     // Three players maximum, which the ROM confirms: Play3PlayerMP is in the
     // achievement table (docs/97).
-    help("Lists a lobby on the master server. Three players max.");
+    help_tip("Lists a lobby on the master server. Up to four players (two for story co-op).");
     badge(WIRED);
     ImGui::SameLine();
     ImGui::TextDisabled("%s", lb_net_host_status());
@@ -4255,6 +4652,30 @@ void tab_multiplayer() {
     ImGui::TextDisabled("  then join from the game's own Multiplayer > Join "
                         "screen");
     ImGui::Spacing();
+    // CO-OP FORK: Join by address -- this build uses no public lobby server
+    // (lb_private_enforce), so a friend is reached by address. The host gives
+    // the address below; the friend types it here, then uses the game's own
+    // Multiplayer > Join.
+    {
+        ImGui::SeparatorText("Join by address");
+        const unsigned short wp = lb_net_wireless_port();
+        char lan[40] = "";
+        if (wp && lb_net_lan_text(lan, (int)sizeof lan))
+            ImGui::Text("Your address for a friend in the same house: %s:%u", lan, (unsigned)wp);
+        char pub0[40];
+        if (wp && lb_net_public_text(pub0, (int)sizeof pub0))
+            ImGui::Text("Over the internet: %s  (your router must let it in)", pub0);
+        static char addr[72] = "";
+        static char status[160] = "";
+        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 14.0f);
+        const bool enter = ImGui::InputTextWithHint("##joinaddr", "host address:port", addr,
+                                                    IM_ARRAYSIZE(addr),
+                                                    ImGuiInputTextFlags_EnterReturnsTrue);
+        ImGui::SameLine();
+        if (ImGui::Button("Join by address") || enter) lb_net_join_address(addr, status, (int)sizeof status);
+        if (status[0]) ImGui::TextWrapped("%s", status);
+        ImGui::Spacing();
+    }
     {
         const unsigned short wp = lb_net_wireless_port();
         if (wp)
@@ -6166,7 +6587,8 @@ void tab_music() {
     // works in a campaign mission that starts without a hero. Map-specific
     // reads the tileset the level actually loaded -- King, Pirate or Mars --
     // which is what "castle / pirate / space" means to the cartridge.
-    help("Faction-aligned: your faction's music.\n"
+    help("Which music plays in battles.\n"
+         "Faction-aligned: your faction's music.\n"
          "Map-specific: one of the map's two factions, picked each match.\n"
          "Random: any faction, picked each match.\n"
          "Always <faction>: that faction's music in every battle.");
@@ -6221,7 +6643,8 @@ void tab_music() {
     // SG-0112: the cartridge restores its saved volumes only once a profile
     // is loaded; LanguageSelect starts every boot at 127/127/50.
     ImGui::Checkbox("Remember Music And Effects Volume", &g_set.remember_volumes);
-    help("The game's own Options volumes apply from the moment the game\n"
+    help("Uses your music and effects volume from the game's Options right from the start.\n"
+         "The game's own Options volumes apply from the moment the game\n"
          "starts, instead of the full volume the intro and title screens\n"
          "always started at. Saving in the game's Options still decides\n"
          "what a profile keeps. Only you hear this.");
@@ -6230,7 +6653,8 @@ void tab_music() {
     // BR-0067 (docs/477): the cartridge plays the "upgrade complete" chime
     // for every army's upgrades, wherever they are.
     ImGui::Checkbox("Hear Only Your Own Upgrades", &g_set.own_research_sound);
-    help("The game plays the \"upgrade complete\" chime for every army's\n"
+    help("Plays the 'upgrade complete' chime only for your own upgrades.\n"
+         "The game plays the \"upgrade complete\" chime for every army's\n"
          "upgrades, the computers' included, wherever they are on the map.\n"
          "On, you hear it only for your own. Off, as on the DS.\n"
          "Only you hear this; it is not sent to other players.");
@@ -6623,6 +7047,712 @@ void draw_lobby_server_label() {
     ImGui::End();
 }
 
+// Co-op fork, four players: the native lobby screens have three player rows, so the
+// fourth player is shown here, under them, while a lobby screen is up
+// (lb_coop_four.inc: coop_four_lobby_line). Display only; no input.
+extern "C" int coop_four_lobby_line(char* name, int cap, int* colour, int* ready);
+extern "C" int lb_overlay_touch_rect(int* x, int* y, int* w, int* h);
+extern "C" int coop_four_pairing_live(void);
+extern "C" void coop_four_pairing_set(int p);
+extern "C" int lb_rules_host_teams(void);
+
+// Co-op fork, 2v2: the pairing, bottom left while a four-player lobby is up. The host
+// picks it (sent to the joiners in its rules message, frozen at the start); a joiner
+// sees the host's. Players are numbered in lobby order, as the rows.
+void draw_lobby_teams() {
+    char name[16];
+    int colour = 0, ready = 0;
+    if (!coop_four_lobby_line(name, (int)sizeof name, &colour, &ready)) return;
+    static const char* const kPair[4] = {"Free for all", "1+2 vs 3+4", "1+3 vs 2+4", "1+4 vs 2+3"};
+    const bool joined = lb_rules_host_teams() >= 0;
+    int cur = coop_four_pairing_live();
+    if (cur < 0 || cur > 3) cur = 0;
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + 8.0f, vp->WorkPos.y + vp->WorkSize.y - 8.0f),
+                            ImGuiCond_Always, ImVec2(0.0f, 1.0f));
+    ImGui::SetNextWindowBgAlpha(0.9f);
+    ImGuiWindowFlags f = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                         ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
+                         ImGuiWindowFlags_NoNav;
+    if (joined) f |= ImGuiWindowFlags_NoInputs;
+    if (ImGui::Begin("##lobbyteams", nullptr, f)) {
+        ImGui::TextUnformatted("Teams:");
+        ImGui::SameLine();
+        if (joined) {
+            ImGui::Text("%s (the host's choice)", kPair[cur]);
+        } else {
+            ImGui::SetNextItemWidth(140.0f);
+            if (ImGui::BeginCombo("##pairing", kPair[cur])) {
+                for (int i = 0; i < 4; ++i)
+                    if (ImGui::Selectable(kPair[i], i == cur)) coop_four_pairing_set(i);
+                ImGui::EndCombo();
+            }
+        }
+    }
+    ImGui::End();
+}
+void draw_lobby_fourth() {
+    char name[16];
+    int colour = 0, ready = 0;
+    if (!coop_four_lobby_line(name, (int)sizeof name, &colour, &ready)) return;
+    // The lobby chooser's order: red, blue, green, orange, purple, grey (teal 6).
+    static const char* const kNames[8] = {"red", "blue", "green", "orange", "purple", "grey", "teal", "?"};
+    static const ImU32 kCols[8] = {IM_COL32(200, 20, 20, 255), IM_COL32(20, 50, 200, 255),
+                                   IM_COL32(20, 150, 30, 255), IM_COL32(240, 120, 20, 255),
+                                   IM_COL32(160, 50, 170, 255), IM_COL32(85, 85, 85, 255),
+                                   IM_COL32(30, 170, 170, 255), IM_COL32(255, 255, 255, 255)};
+    // The row where the native fourth one would be (Sol batch 29: the stock rows are
+    // y24-48, 48-72, 72-96 on the lobby's bottom screen; names x72-200, ready box
+    // x200-224, colour squares x48-64 at y+4..y+20; the chooser starts at y128), drawn
+    // over the touch screen in DS pixels scaled to the window. The game's layout is
+    // left alone: the screen frees its layout image on close (0x020E2304 ->
+    // 0x0204CA50), so a replacement image could not live outside its heap.
+    // Enhanced: the bottom picture's window rectangle and the guest's drawn size
+    // (frontend.cpp, lb_overlay_set_field_rect; a menu is 256x192, centred if wider).
+    // DS Vanilla: the touch screen's rectangle.
+    float ox = 0, oy = 0, sx = 0, sy = 0;
+    int fx = 0, fy = 0, fw = 0, fh = 0, gw = 0, gh = 0;
+    if (lb_setting_enhanced() && lb_overlay_field_rect(&fx, &fy, &fw, &fh, &gw, &gh) &&
+        gw >= 256 && gh >= 192 && fw >= 128 && fh >= 96) {
+        sx = (float)fw / (float)gw;
+        sy = (float)fh / (float)gh;
+        ox = (float)fx + (float)(gw - 256) * 0.5f * sx;
+        oy = (float)fy + (float)(gh - 192) * 0.5f * sy;
+    } else if (!lb_setting_enhanced() && lb_overlay_touch_rect(&fx, &fy, &fw, &fh) &&
+               fw >= 128 && fh >= 96) {
+        sx = (float)fw / 256.0f;
+        sy = (float)fh / 192.0f;
+        ox = (float)fx;
+        oy = (float)fy;
+    }
+    if (sx > 0.0f) {
+        auto P = [&](float x, float y) { return ImVec2(ox + x * sx, oy + y * sy); };
+        ImDrawList* dl = ImGui::GetBackgroundDrawList();
+        dl->AddRectFilled(P(47, 99), P(65, 117), IM_COL32(10, 10, 30, 255));
+        dl->AddRectFilled(P(48, 100), P(64, 116), kCols[colour & 7]);
+        dl->AddRectFilled(P(48, 100), P(64, 102), IM_COL32(255, 255, 255, 70));
+        ImFont* font = ImGui::GetFont();
+        const float fs = 14.0f * sy;
+        const char* shown = name[0] ? name : "?";
+        const ImVec2 sz = font->CalcTextSizeA(fs, FLT_MAX, 0.0f, shown);
+        const ImVec2 at(P(72, 0).x, P(0, 108).y - sz.y * 0.5f);
+        dl->AddText(font, fs, ImVec2(at.x + sx, at.y + sy), IM_COL32(0, 0, 0, 220), shown);
+        dl->AddText(font, fs, at, IM_COL32(205, 210, 225, 255), shown);
+        // Measured off the native rows' boxes (window shots, 2x): box 202-212 x
+        // y+5..y+15, the tick from its left middle to past its top right.
+        dl->AddRectFilled(P(202, 101), P(212, 111), IM_COL32(25, 60, 200, 255));
+        dl->AddRect(P(202, 101), P(212, 111), IM_COL32(140, 180, 255, 255), 0.0f, 0,
+                    std::max(1.0f, sx));
+        if (ready) {
+            const ImVec2 pts[3] = {P(204.5f, 105), P(207.5f, 108), P(214, 100.5f)};
+            dl->AddPolyline(pts, 3, IM_COL32(20, 20, 20, 255), 0, std::max(2.0f, 2.6f * sx));
+            dl->AddPolyline(pts, 3, IM_COL32(90, 230, 90, 255), 0, std::max(1.5f, 1.6f * sx));
+        }
+        return;
+    }
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + 8.0f, vp->WorkPos.y + vp->WorkSize.y - 8.0f),
+                            ImGuiCond_Always, ImVec2(0.0f, 1.0f));
+    ImGui::SetNextWindowBgAlpha(0.9f);
+    const ImGuiWindowFlags f = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                               ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
+                               ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoInputs;
+    if (ImGui::Begin("##lobbyfourth", nullptr, f)) {
+        ImGui::TextUnformatted("Player 4:");
+        ImGui::SameLine();
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kCols[colour & 7]), "%s",
+                           name[0] ? name : "(no name)");
+        ImGui::SameLine();
+        ImGui::Text("(%s, %s)", kNames[colour & 7], ready ? "ready" : "not ready");
+    }
+    ImGui::End();
+}
+
+// ---- co-op fork: THE BATTLE HUD (owner's wishes, 2026-12-08; ROADMAP §12) ----
+//
+// In a battle, on the main window, so nothing needs a trip to the top screen:
+//   * top left: the game's own bricks and units counters, cut pixel for pixel
+//     from the top screen's bottom bar (rows 168..191, x 0..151) and drawn at a
+//     whole multiple, so the numbers and the art are exactly the cartridge's;
+//   * top middle, in a co-op story mission: the blue LEGO studs collected of
+//     the mission's total (the banner's own two numbers, lb_coop_hud.inc);
+//   * top right, online: each player's name in their colour, "you" marked,
+//     a defeated player dimmed.
+// Display only (lb_hud_data reads, never writes). LB_HUD=0 turns it off.
+struct LbHudPlayer { char name[16]; unsigned rgb; int local; int defeated; int ping; };
+extern "C" int lb_hud_data(int* studs, int* studs_total, int* online, LbHudPlayer* pl, int cap,
+                           int* n_players);
+static SDL_Texture* g_hud_bar = nullptr;   // the top screen's bar row (256x24): its icons
+static SDL_Texture* g_hud_map = nullptr;   // the main window's minimap (96x96)
+static bool g_hud_bar_seen = false;
+struct LbHudCounters { int ok; unsigned bricks; int units, units_max, specials, specials_max; int timer_ms; };
+struct LbHudSel { int n; int bp, hp, hp_max, owner; int ship_loaded; unsigned offers; int offers_known; int art[10]; };
+extern "C" int lb_hud_counters(LbHudCounters* c);
+extern "C" int lb_hud_minimap(uint32_t* out);
+extern "C" int lb_hud_selection(LbHudSel* s);
+extern "C" int lb_hud_build_items(int* bps, int* state, int* cost, int* is_unit, int cap);
+extern "C" int lb_teams_build_icon_rgba(int bp, unsigned int out[576]);   /* lb_teams.cpp */
+extern "C" int lb_teams_ui_art_rgba(int rec, unsigned int out[576]);      /* lb_teams.cpp */
+extern "C" const char* lb_teams_spell_name(int id);                       /* lb_teams.cpp */
+struct LbHudListItem { int widget, art, spell, state; };
+struct LbHudQueue { int n; int bp[3]; int pct; int qidx[3]; };
+extern "C" int lb_hud_queue(LbHudQueue* q);
+struct LbHudObjective { int done; char text[192]; };
+extern "C" int lb_hud_objectives(LbHudObjective* o, int cap);
+static float g_hud_tl_bottom = 0.0f;   // where the counters box ends (objectives go below)
+extern "C" int lb_hud_list2_items(LbHudListItem* it, int cap, int* n_out);
+static std::map<int, SDL_Texture*> g_hud_art_icons;   // UIMgrData record -> its picture
+static std::map<int, SDL_Texture*> g_hud_build_icons;   // blueprint -> its build-menu icon
+extern "C" const char* lb_teams_unit_name(int bp);   /* lb_teams.cpp */
+extern "C" void lb_quick_request(int action);         /* lb_patches.cpp */
+extern "C" uint32_t lb_selection_sig(void);           /* lb_patches.cpp */
+// Retire needs a second press within 0.8 s for the same selection (key or button).
+static bool hud_retire_confirmed();
+static std::mutex g_hud_hint_mu;
+static std::string g_hud_hint;
+static Uint32 g_hud_hint_until = 0;
+extern "C" void lb_hud_hint(const char* text, Uint32 ms) {
+    std::lock_guard<std::mutex> lk(g_hud_hint_mu);
+    g_hud_hint = text ? text : "";
+    g_hud_hint_until = SDL_GetTicks() + ms;
+}
+static bool top_own_wanted();   // below (SG-0072)
+extern "C" void draw_coop_update();   // below: the auto-updater (co-op fork)
+static float g_top_panel_rect[4] = {0, 0, 0, 0};   // the Top Screen panel, last drawn
+static int g_top_panel_frame = -100;
+
+static bool hud_bar_present(const uint32_t* px) {
+    // The bar's top edge is one dark row (16,16,24) over the panel colour (40,32,48).
+    auto rgb = [&](int x, int y) { return px[y * 256 + x] & 0xFFFFFFu; };
+    return rgb(2, 168) == 0x101018u && rgb(40, 168) == 0x101018u && rgb(120, 168) == 0x101018u &&
+           rgb(40, 170) == 0x282030u;
+}
+
+void draw_coop_hud(SDL_Renderer* renderer) {
+    static const bool off = [] { const char* v = std::getenv("LB_HUD"); return v && v[0] == '0'; }();
+    if (off || !g_set.enhanced) return;
+    int studs = -1, total = -1, online = 0, np = 0;
+    LbHudPlayer pl[4];
+    if (!lb_hud_data(&studs, &total, &online, pl, 4, &np)) return;
+    const ImVec2 ds = ImGui::GetIO().DisplaySize;
+    const int k = std::max(1, std::min(4, (int)std::lround(ds.y / 540.0f)));
+    const float m = 6.0f * (float)k;
+    ImDrawList* dl = ImGui::GetBackgroundDrawList();
+    const ImU32 navy = IM_COL32(0, 16, 74, 235), edge = IM_COL32(41, 74, 180, 255);
+    // Keep clear of the Top Screen panel where the player has put it: a box it
+    // would cover moves down below it.
+    const bool have_panel = g_top_visible && !top_own_wanted() &&
+                            ImGui::GetFrameCount() - g_top_panel_frame <= 2;
+    const float* tp = g_top_panel_rect;
+    auto clear_of_panel = [&](ImVec2 a, ImVec2 b) {
+        if (have_panel && a.x < tp[2] && b.x > tp[0] && a.y < tp[3] && b.y > tp[1])
+            return tp[3] + m - a.y;
+        return 0.0f;
+    };
+    ImFont* font = ImGui::GetFont();
+    const float fs = 13.0f * (float)k;
+    auto text = [&](ImVec2 at, ImU32 col, const char* s) {
+        dl->AddText(font, fs, ImVec2(at.x + (float)k, at.y + (float)k), IM_COL32(8, 16, 56, 255), s);
+        dl->AddText(font, fs, at, col, s);
+    };
+    // Top left: the bricks, units, specials and the mission timer, read from the
+    // simulation (lb_hud_counters); the icons are the cartridge's own, taken from
+    // the top screen's bar whenever it shows (kept once seen).
+    if (g_top_pixels && g_top_w == 256 && g_top_h == 192 &&
+        hud_bar_present((const uint32_t*)g_top_pixels)) {
+        if (!g_hud_bar) {
+            g_hud_bar = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, 256, 24);
+            if (g_hud_bar) SDL_SetTextureScaleMode(g_hud_bar, SDL_ScaleModeNearest);
+        }
+        if (g_hud_bar) {
+            SDL_UpdateTexture(g_hud_bar, nullptr, (const uint8_t*)g_top_pixels + 168 * 256 * 4, 256 * 4);
+            g_hud_bar_seen = true;
+        }
+    }
+    LbHudCounters cnt;
+    if (lb_hud_counters(&cnt)) {
+        const float pad = 6.0f * (float)k, isz = 20.0f * (float)k, gap = 10.0f * (float)k;
+        char sb[16], su[16], ss[16], st[16];
+        std::snprintf(sb, sizeof sb, "%u", cnt.bricks);
+        std::snprintf(su, sizeof su, "%d/%d", cnt.units, cnt.units_max);
+        std::snprintf(ss, sizeof ss, "%d/%d", cnt.specials, cnt.specials_max);
+        if (cnt.timer_ms >= 0)
+            std::snprintf(st, sizeof st, "%02d:%02d", cnt.timer_ms / 60000, (cnt.timer_ms / 1000) % 60);
+        // Icon x ranges in the bar (bricks, units, specials), rows 4..20.
+        static const float kIcon[3][2] = {{6, 26}, {85, 105}, {158, 178}};
+        const char* vals[4] = {sb, su, cnt.specials_max > 0 ? ss : nullptr, cnt.timer_ms >= 0 ? st : nullptr};
+        float w = pad;
+        for (int i = 0; i < 4; ++i)
+            if (vals[i]) w += (i < 3 ? isz + 3.0f * (float)k : 0.0f) + font->CalcTextSizeA(fs, FLT_MAX, 0.0f, vals[i]).x + gap;
+        w += pad - gap;
+        const float h = isz + 2.0f * pad;
+        ImVec2 a(m, m), b(m + w, m + h);
+        { const float dy = clear_of_panel(a, b); a.y += dy; b.y += dy; }
+        dl->AddRectFilled(a, b, navy, 3.0f * (float)k);
+        dl->AddRect(a, b, edge, 3.0f * (float)k, 0, (float)k);
+        g_hud_tl_bottom = b.y;
+        float x = a.x + pad;
+        for (int i = 0; i < 4; ++i) {
+            if (!vals[i]) continue;
+            if (i < 3) {
+                const float iw = (kIcon[i][1] - kIcon[i][0]) * isz / 20.0f;
+                if (g_hud_bar_seen)
+                    dl->AddImage((ImTextureID)(intptr_t)g_hud_bar, ImVec2(x, a.y + pad), ImVec2(x + iw, a.y + pad + isz * 16.0f / 20.0f + 4.0f * (float)k),
+                                 ImVec2(kIcon[i][0] / 256.0f, 4.0f / 24.0f), ImVec2(kIcon[i][1] / 256.0f, 20.0f / 24.0f));
+                x += iw + 3.0f * (float)k;
+            }
+            const ImVec2 ts = font->CalcTextSizeA(fs, FLT_MAX, 0.0f, vals[i]);
+            const bool full = (i == 1 && cnt.units >= cnt.units_max) || (i == 2 && cnt.specials >= cnt.specials_max);
+            text(ImVec2(x, std::floor(a.y + (h - ts.y) * 0.5f)), full ? IM_COL32(255, 206, 90, 255) : IM_COL32(232, 236, 255, 255), vals[i]);
+            x += ts.x + gap;
+        }
+    }
+    // Top middle: the studs, in a co-op story mission.
+    if (studs >= 0 && total > 0) {
+        char s[32];
+        std::snprintf(s, sizeof s, "%d / %d", studs, total);
+        const ImVec2 ts = font->CalcTextSizeA(fs, FLT_MAX, 0.0f, s);
+        const float icon = 14.0f * (float)k, pad = 6.0f * (float)k;
+        const float w = pad + icon + pad + ts.x + pad, h = std::max(icon, ts.y) + 2.0f * (float)k + pad;
+        ImVec2 a(std::floor((ds.x - w) * 0.5f), m), b(a.x + w, a.y + h);
+        { const float dy = clear_of_panel(a, b); a.y += dy; b.y += dy; }
+        dl->AddRectFilled(a, b, navy, 3.0f * (float)k);
+        dl->AddRect(a, b, edge, 3.0f * (float)k, 0, (float)k);
+        // A blue stud, seen from above at a slant: the top face, its rim, the shine.
+        const ImVec2 c(a.x + pad + icon * 0.5f, a.y + h * 0.5f);
+        const float r = icon * 0.5f;
+        dl->AddCircleFilled(ImVec2(c.x, c.y + (float)k), r, IM_COL32(10, 30, 110, 255));
+        dl->AddCircleFilled(c, r, IM_COL32(40, 100, 230, 255));
+        dl->AddCircleFilled(ImVec2(c.x, c.y - r * 0.15f), r * 0.68f, IM_COL32(80, 150, 255, 255));
+        dl->AddCircleFilled(ImVec2(c.x - r * 0.3f, c.y - r * 0.4f), r * 0.18f, IM_COL32(220, 240, 255, 255));
+        const ImU32 col = studs >= total ? IM_COL32(255, 206, 90, 255) : IM_COL32(232, 236, 255, 255);
+        text(ImVec2(a.x + pad + icon + pad, std::floor(a.y + (h - ts.y) * 0.5f)), col, s);
+    }
+    // Top right: the players, online.
+    if (online && np > 0) {
+        const float pad = 6.0f * (float)k, sw = 9.0f * (float)k, row = fs + 4.0f * (float)k;
+        float wmax = 0.0f;
+        char lines[4][40];
+        for (int i = 0; i < np; ++i) {
+            char ms[16] = "";
+            if (!pl[i].local && pl[i].ping > 0) std::snprintf(ms, sizeof ms, "  %d ms", pl[i].ping);
+            std::snprintf(lines[i], sizeof lines[i], "%s%s%s", pl[i].name[0] ? pl[i].name : "?",
+                          pl[i].local ? " (you)" : "", ms);
+            wmax = std::max(wmax, font->CalcTextSizeA(fs, FLT_MAX, 0.0f, lines[i]).x);
+        }
+        const float w = pad + sw + pad + wmax + pad, h = pad + row * (float)np - 4.0f * (float)k + pad;
+        ImVec2 a(std::floor(ds.x - m - w), m), b(a.x + w, a.y + h);
+        { const float dy = clear_of_panel(a, b); a.y += dy; b.y += dy; }
+        dl->AddRectFilled(a, b, navy, 3.0f * (float)k);
+        dl->AddRect(a, b, edge, 3.0f * (float)k, 0, (float)k);
+        for (int i = 0; i < np; ++i) {
+            const float y = a.y + pad + row * (float)i;
+            const unsigned c = pl[i].rgb;
+            const ImU32 sc = IM_COL32((c >> 16) & 255, (c >> 8) & 255, c & 255, pl[i].defeated ? 90 : 255);
+            const ImVec2 s0(a.x + pad, y + (fs - sw) * 0.5f);
+            dl->AddRectFilled(ImVec2(s0.x - (float)k, s0.y - (float)k), ImVec2(s0.x + sw + (float)k, s0.y + sw + (float)k),
+                              IM_COL32(8, 16, 56, 255));
+            dl->AddRectFilled(s0, ImVec2(s0.x + sw, s0.y + sw), sc);
+            // The round trip in its own colour: green under 120 ms, orange under 250, red above.
+            const int pg = pl[i].local ? -1 : pl[i].ping;
+            const ImU32 tc = pl[i].defeated ? IM_COL32(130, 150, 210, 255) : IM_COL32(232, 236, 255, 255);
+            const char* cut = pg > 0 ? std::strstr(lines[i], "  ") : nullptr;
+            if (cut) {
+                const std::string nm(lines[i], (size_t)(cut - lines[i]));
+                text(ImVec2(a.x + pad + sw + pad, y), tc, nm.c_str());
+                const float nx = font->CalcTextSizeA(fs, FLT_MAX, 0.0f, nm.c_str()).x;
+                text(ImVec2(a.x + pad + sw + pad + nx, y),
+                     pg < 120 ? IM_COL32(110, 220, 110, 255) : pg < 250 ? IM_COL32(255, 176, 32, 255)
+                                                                         : IM_COL32(255, 90, 80, 255), cut);
+            } else {
+                text(ImVec2(a.x + pad + sw + pad, y), tc, lines[i]);
+            }
+        }
+    }    std::string hint;
+    {
+        std::lock_guard<std::mutex> lk(g_hud_hint_mu);
+        if (!g_hud_hint.empty() && (int)(g_hud_hint_until - SDL_GetTicks()) > 0) hint = g_hud_hint;
+    }
+    if (!hint.empty()) {
+        const ImVec2 ts = font->CalcTextSizeA(fs, FLT_MAX, 0.0f, hint.c_str());
+        const float pad = 6.0f * (float)k;
+        const ImVec2 a(std::floor((ds.x - ts.x) * 0.5f) - pad, m + 34.0f * (float)k);
+        const ImVec2 b(a.x + ts.x + 2.0f * pad, a.y + ts.y + 2.0f * pad);
+        dl->AddRectFilled(a, b, navy, 3.0f * (float)k);
+        dl->AddRect(a, b, IM_COL32(255, 176, 32, 255), 3.0f * (float)k, 0, (float)k);
+        text(ImVec2(a.x + pad, a.y + pad), IM_COL32(255, 206, 90, 255), hint.c_str());
+    }
+}
+
+// co-op fork (ROADMAP §12, Sol batch 42 Q3/Q4): the minimap and the selection
+// with its commands on the main window, so the top screen is not needed in a
+// battle. The minimap is the game's own canvas (terrain, fog, team dots, camera
+// box); a click or drag centres the camera through the game's own minimap tap
+// (request 30000 + y*96 + x). The panel names the selected unit (or counts the
+// selection) and offers the blue list's commands as buttons that press the
+// game's own (20000 + widget id; Unload sails a ship to the shore first).
+// LB_HUD_MAP=0 / LB_HUD_CMDS=0 turn either off.
+static const char* const kHudCmdName[10] = {"Patrol", "Build", "Stop", "Retire (Del x2)", "Repair",
+                                            "Attack (F)", "Load", "Unload (U)", "Rally", "Hold"};
+static bool hud_retire_confirmed() {
+    static Uint32 armed = 0;
+    static uint32_t armed_sel = 0;
+    const Uint32 now = SDL_GetTicks();
+    const uint32_t sel = lb_selection_sig();
+    if (!sel) { armed = 0; return false; }
+    if (!armed || now - armed > 800u || sel != armed_sel) {
+        armed = now;
+        armed_sel = sel;
+        lb_hud_hint("Press again to retire (delete) the selected units", 800u);
+        return false;
+    }
+    armed = 0;
+    lb_hud_hint("", 0u);
+    return true;
+}
+void draw_coop_hud_panels(SDL_Renderer* renderer) {
+    static const bool off = [] { const char* v = std::getenv("LB_HUD"); return v && v[0] == '0'; }();
+    static const bool no_map = [] { const char* v = std::getenv("LB_HUD_MAP"); return v && v[0] == '0'; }();
+    static const bool no_cmd = [] { const char* v = std::getenv("LB_HUD_CMDS"); return v && v[0] == '0'; }();
+    if (off || !g_set.enhanced) return;
+    int studs = -1, total = -1, online = 0, np = 0;
+    LbHudPlayer pl[4];
+    if (!lb_hud_data(&studs, &total, &online, pl, 4, &np)) return;
+    const ImVec2 ds = ImGui::GetIO().DisplaySize;
+    const int k = std::max(1, std::min(4, (int)std::lround(ds.y / 540.0f)));
+    const float m = 6.0f * (float)k;
+    const ImGuiWindowFlags wf = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoSavedSettings |
+                                ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav |
+                                ImGuiWindowFlags_NoMove | ImGuiWindowFlags_AlwaysAutoResize;
+    // The minimap, bottom left.
+    if (!no_map) {
+        static uint32_t px[96 * 96];
+        if (lb_hud_minimap(px)) {
+            if (!g_hud_map) {
+                g_hud_map = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, 96, 96);
+                if (g_hud_map) SDL_SetTextureScaleMode(g_hud_map, SDL_ScaleModeNearest);
+            }
+            if (g_hud_map) {
+                SDL_UpdateTexture(g_hud_map, nullptr, px, 96 * 4);
+                // Small by default (like a strategy game's corner map): 1x per 540
+                // window rows, whole multiples only; the wheel over it sets 1x..4x.
+                const int ms = g_set.hud_map_scale > 0 ? g_set.hud_map_scale : k;
+                const float side = 96.0f * (float)ms;
+                ImGui::SetNextWindowPos(ImVec2(m, ds.y - m), ImGuiCond_Always, ImVec2(0.0f, 1.0f));
+                ImGui::SetNextWindowBgAlpha(0.9f);
+                ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2((float)k * 3.0f, (float)k * 3.0f));
+                if (ImGui::Begin("##coop_minimap", nullptr, wf)) {
+                    const ImVec2 at = ImGui::GetCursorScreenPos();
+                    ImGui::Image((ImTextureID)(intptr_t)g_hud_map, ImVec2(side, side));
+                    ImGui::SetCursorScreenPos(at);
+                    ImGui::InvisibleButton("##mmclick", ImVec2(side, side));
+                    if (ImGui::IsItemHovered() && ImGui::GetIO().MouseWheel != 0.0f) {
+                        const int now = g_set.hud_map_scale > 0 ? g_set.hud_map_scale : k;
+                        g_set.hud_map_scale = std::max(1, std::min(4, now + (ImGui::GetIO().MouseWheel > 0.0f ? 1 : -1)));
+                    }
+                    static int last = -1;
+                    if (ImGui::IsItemActive() && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+                        const ImVec2 mp = ImGui::GetIO().MousePos;
+                        const int x = std::max(0, std::min(95, (int)((mp.x - at.x) * 96.0f / side)));
+                        const int y = std::max(0, std::min(95, (int)((mp.y - at.y) * 96.0f / side)));
+                        const int req = 30000 + y * 96 + x;
+                        if (req != last) { lb_quick_request(req); last = req; }
+                    } else {
+                        last = -1;
+                    }
+                }
+                ImGui::End();
+                ImGui::PopStyleVar();
+            }
+        }
+    }
+    // The build panel, bottom right (a builder selected): the game's own build-menu
+    // icons in a grid; a click asks for that building by its blueprint (40000 + id),
+    // which presses its button in the game's build list, and the game's placement
+    // then follows on the field as after a tap. LB_HUD_BUILD=0 turns it off.
+    static const bool no_build = [] { const char* v = std::getenv("LB_HUD_BUILD"); return v && v[0] == '0'; }();
+    int bps[24], bst[24], bcost[24], bunit[24];
+    const int nb = no_build ? 0 : lb_hud_build_items(bps, bst, bcost, bunit, 24);
+    bool training = nb > 0;
+    for (int i = 0; i < nb; ++i) training = training && bunit[i];
+    LbHudCounters bank;
+    const unsigned have = lb_hud_counters(&bank) ? bank.bricks : 0u;
+    if (nb > 0) {
+        const float isz = 24.0f * (float)(k + 1);
+        ImGui::SetNextWindowPos(ImVec2(ds.x - m, ds.y - m), ImGuiCond_Always, ImVec2(1.0f, 1.0f));
+        ImGui::SetNextWindowBgAlpha(0.9f);
+        if (ImGui::Begin("##coop_build", nullptr, wf)) {
+            ImGui::TextUnformatted(training ? "Train" : "Build");
+            const int cols = 4;
+            for (int i = 0; i < nb; ++i) {
+                SDL_Texture*& t = g_hud_build_icons[bps[i]];
+                if (!t) {
+                    static unsigned int px[576];
+                    if (lb_teams_build_icon_rgba(bps[i], px)) {
+                        t = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, 24, 24);
+                        if (t) {
+                            SDL_UpdateTexture(t, nullptr, px, 24 * 4);
+                            SDL_SetTextureBlendMode(t, SDL_BLENDMODE_BLEND);
+                            SDL_SetTextureScaleMode(t, SDL_ScaleModeNearest);
+                        }
+                    }
+                }
+                if (i % cols) ImGui::SameLine();
+                ImGui::PushID(bps[i]);
+                // Dimmed when the game says it cannot be had now, or its cost is more
+                // than the bricks (known without opening the game's list).
+                const bool cant = bst[i] == 0 || (unsigned)bcost[i] > have;
+                const ImVec4 tint = cant ? ImVec4(0.45f, 0.45f, 0.5f, 1.0f) : ImVec4(1, 1, 1, 1);
+                bool hit = false;
+                if (t) {
+                    hit = ImGui::ImageButton("##b", (ImTextureID)(intptr_t)t, ImVec2(isz, isz), ImVec2(0, 0),
+                                             ImVec2(1, 1), ImVec4(0, 0, 0, 0), tint);
+                } else {
+                    char lb[8];
+                    std::snprintf(lb, sizeof lb, "%d", bps[i]);
+                    hit = ImGui::Button(lb, ImVec2(isz, isz));
+                }
+                {   // the cost on the icon's lower edge, orange when it is more than the bricks
+                    const ImVec2 r0 = ImGui::GetItemRectMin(), r1 = ImGui::GetItemRectMax();
+                    char c[12];
+                    std::snprintf(c, sizeof c, "%d", bcost[i]);
+                    ImFont* f = ImGui::GetFont();
+                    const float cfs = 13.0f * (float)k;
+                    const ImVec2 ts = f->CalcTextSizeA(cfs, FLT_MAX, 0.0f, c);
+                    const ImVec2 at(std::floor(r1.x - ts.x - 3.0f * (float)k), std::floor(r1.y - ts.y - 2.0f * (float)k));
+                    ImDrawList* wl = ImGui::GetWindowDrawList();
+                    wl->AddRectFilled(ImVec2(at.x - 2.0f * (float)k, at.y), ImVec2(r1.x - (float)k, r1.y - (float)k),
+                                      IM_COL32(0, 16, 74, 200));
+                    wl->AddText(f, cfs, at, (unsigned)bcost[i] > have ? IM_COL32(255, 150, 40, 255)
+                                                                     : IM_COL32(232, 236, 255, 255), c);
+                }
+                if (ImGui::IsItemHovered()) {
+                    const char* nm = lb_teams_unit_name(bps[i]);
+                    ImGui::SetTooltip("%s: %d bricks%s", nm && nm[0] ? nm : (bunit[i] ? "Unit" : "Building"), bcost[i],
+                                      cant ? " (not now)" : "");
+                }
+                if (hit) lb_quick_request(40000 + bps[i]);
+                ImGui::PopID();
+            }
+            // The building's queue (Sol batch 43 Q1): the units in training, the
+            // first with its progress; a click cancels that slot through the
+            // game's own queue button (requests 40..42).
+            LbHudQueue q;
+            if (training && lb_hud_queue(&q) && q.n > 0) {
+                ImGui::TextUnformatted("Training");
+                const float qs = 24.0f * (float)k;
+                for (int i = 0; i < q.n; ++i) {
+                    if (i) ImGui::SameLine();
+                    SDL_Texture*& t = g_hud_build_icons[q.bp[i]];
+                    if (!t) {
+                        static unsigned int px[576];
+                        if (lb_teams_build_icon_rgba(q.bp[i], px)) {
+                            t = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, 24, 24);
+                            if (t) {
+                                SDL_UpdateTexture(t, nullptr, px, 24 * 4);
+                                SDL_SetTextureBlendMode(t, SDL_BLENDMODE_BLEND);
+                                SDL_SetTextureScaleMode(t, SDL_ScaleModeNearest);
+                            }
+                        }
+                    }
+                    ImGui::PushID(1000 + i);
+                    const bool hit = t ? ImGui::ImageButton("##q", (ImTextureID)(intptr_t)t, ImVec2(qs, qs))
+                                       : ImGui::Button("?", ImVec2(qs, qs));
+                    if (i == 0 && q.pct >= 0) {
+                        const ImVec2 r0 = ImGui::GetItemRectMin(), r1 = ImGui::GetItemRectMax();
+                        const float bh = 3.0f * (float)k;
+                        ImDrawList* wl = ImGui::GetWindowDrawList();
+                        wl->AddRectFilled(ImVec2(r0.x, r1.y - bh), r1, IM_COL32(0, 12, 56, 255));
+                        wl->AddRectFilled(ImVec2(r0.x, r1.y - bh),
+                                          ImVec2(r0.x + (r1.x - r0.x) * (float)q.pct / 100.0f, r1.y),
+                                          IM_COL32(255, 176, 32, 255));
+                    }
+                    // The game's queue buttons (730..) are the queue [e+0x200]'s slots:
+                    // a click cancels this unit's slot, when it has one.
+                    const int slot = q.qidx[i];
+                    if (ImGui::IsItemHovered()) {
+                        const char* nm = lb_teams_unit_name(q.bp[i]);
+                        if (i == 0 && q.pct >= 0)
+                            ImGui::SetTooltip("%s: %d%%%s", nm && nm[0] ? nm : "Unit", q.pct, slot >= 0 ? " (click to cancel)" : "");
+                        else
+                            ImGui::SetTooltip("%s, waiting%s", nm && nm[0] ? nm : "Unit", slot >= 0 ? " (click to cancel)" : "");
+                    }
+                    if (hit && slot >= 0 && slot < 3) lb_quick_request(40 + slot);
+                    ImGui::PopID();
+                }
+            }
+        }
+        ImGui::End();
+    }
+    // The ability panel, bottom right (a hero selected): the hero's abilities as the
+    // game's own button pictures, bigger; a click presses that ability's own
+    // button (50000 + widget id), and the game's targeting follows as after a tap.
+    LbHudListItem ab[16];
+    int na = 0;
+    const int lg = (no_build || nb > 0) ? 0 : lb_hud_list2_items(ab, 16, &na);
+    if (lg && na > 0) {
+        const float isz = 24.0f * (float)(k + 1);
+        ImGui::SetNextWindowPos(ImVec2(ds.x - m, ds.y - m), ImGuiCond_Always, ImVec2(1.0f, 1.0f));
+        ImGui::SetNextWindowBgAlpha(0.9f);
+        if (ImGui::Begin("##coop_abilities", nullptr, wf)) {
+            ImGui::TextUnformatted(lg == 2 ? "Abilities" : "Actions");
+            for (int i = 0; i < na; ++i) {
+                SDL_Texture*& t = g_hud_art_icons[ab[i].art];
+                if (!t) {
+                    static unsigned int px[576];
+                    if (lb_teams_ui_art_rgba(ab[i].art, px)) {
+                        t = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, 24, 24);
+                        if (t) {
+                            SDL_UpdateTexture(t, nullptr, px, 24 * 4);
+                            SDL_SetTextureBlendMode(t, SDL_BLENDMODE_BLEND);
+                            SDL_SetTextureScaleMode(t, SDL_ScaleModeNearest);
+                        }
+                    }
+                }
+                if (i % 4) ImGui::SameLine();
+                ImGui::PushID(ab[i].widget);
+                const bool cant = ab[i].state == 0;
+                const ImVec4 tint = cant ? ImVec4(0.45f, 0.45f, 0.5f, 1.0f) : ImVec4(1, 1, 1, 1);
+                bool hit = false;
+                if (t) {
+                    hit = ImGui::ImageButton("##a", (ImTextureID)(intptr_t)t, ImVec2(isz, isz), ImVec2(0, 0),
+                                             ImVec2(1, 1), ImVec4(0, 0, 0, 0), tint);
+                } else {
+                    char lb[8];
+                    std::snprintf(lb, sizeof lb, "%d", i + 1);
+                    hit = ImGui::Button(lb, ImVec2(isz, isz));
+                }
+                if (ImGui::IsItemHovered()) {
+                    const char* nm = ab[i].spell >= 0 ? lb_teams_spell_name(ab[i].spell) : nullptr;
+                    ImGui::SetTooltip("%s%s", nm && nm[0] ? nm : "Ability", cant ? " (not now)" : "");
+                }
+                if (hit) lb_quick_request(50000 + ab[i].widget);
+                ImGui::PopID();
+            }
+        }
+        ImGui::End();
+    }
+    // The mission's objectives (Sol batch 43 Q3), below the counters: what the
+    // top screen's objectives tab shows, so it is not needed. LB_HUD_OBJ=0 off.
+    static const bool no_obj = [] { const char* v = std::getenv("LB_HUD_OBJ"); return v && v[0] == '0'; }();
+    LbHudObjective obj[6];
+    const int no = no_obj ? 0 : lb_hud_objectives(obj, 6);
+    if (no > 0) {
+        ImDrawList* dl = ImGui::GetBackgroundDrawList();
+        ImFont* f = ImGui::GetFont();
+        const float fs = 13.0f * (float)k, pad = 6.0f * (float)k, wrap = 230.0f * (float)k;
+        float h = pad;
+        for (int i = 0; i < no; ++i) h += f->CalcTextSizeA(fs, FLT_MAX, wrap - 14.0f * (float)k, obj[i].text).y + 3.0f * (float)k;
+        h += pad;
+        const ImVec2 a(m, (g_hud_tl_bottom > 0.0f ? g_hud_tl_bottom : m) + m), b(m + wrap + 2.0f * pad, a.y + h);
+        dl->AddRectFilled(a, b, IM_COL32(0, 16, 74, 220), 3.0f * (float)k);
+        dl->AddRect(a, b, IM_COL32(41, 74, 180, 255), 3.0f * (float)k, 0, (float)k);
+        float y = a.y + pad;
+        for (int i = 0; i < no; ++i) {
+            const ImU32 col = obj[i].done ? IM_COL32(130, 150, 210, 255) : IM_COL32(232, 236, 255, 255);
+            const ImVec2 box(a.x + pad, y + 2.0f * (float)k);
+            const float bs = 8.0f * (float)k;
+            dl->AddRect(box, ImVec2(box.x + bs, box.y + bs), IM_COL32(255, 176, 32, 255), 0.0f, 0, (float)k);
+            if (obj[i].done) dl->AddRectFilled(ImVec2(box.x + 2.0f * (float)k, box.y + 2.0f * (float)k),
+                                               ImVec2(box.x + bs - 2.0f * (float)k, box.y + bs - 2.0f * (float)k),
+                                               IM_COL32(255, 176, 32, 255));
+            const ImVec2 at(a.x + pad + 14.0f * (float)k, y);
+            dl->AddText(f, fs, ImVec2(at.x + (float)k, at.y + (float)k), IM_COL32(8, 16, 56, 255), obj[i].text, nullptr,
+                        wrap - 14.0f * (float)k);
+            dl->AddText(f, fs, at, col, obj[i].text, nullptr, wrap - 14.0f * (float)k);
+            y += f->CalcTextSizeA(fs, FLT_MAX, wrap - 14.0f * (float)k, obj[i].text).y + 3.0f * (float)k;
+        }
+    }
+    // The selection and its commands, bottom centre.
+    LbHudSel sel;
+    if (!no_cmd && lb_hud_selection(&sel) && sel.n > 0) {
+        ImGui::SetNextWindowPos(ImVec2(ds.x * 0.5f, ds.y - m), ImGuiCond_Always, ImVec2(0.5f, 1.0f));
+        ImGui::SetNextWindowBgAlpha(0.9f);
+        if (ImGui::Begin("##coop_cmds", nullptr, wf)) {
+            if (sel.bp >= 0) {
+                const char* nm = lb_teams_unit_name(sel.bp);
+                ImGui::Text("%s", nm && nm[0] ? nm : "Unit");
+                if (sel.hp_max > 0) {
+                    ImGui::SameLine();
+                    ImGui::TextDisabled("%d / %d", sel.hp, sel.hp_max);
+                }
+            } else {
+                ImGui::Text("%d units selected", sel.n);
+            }
+            bool first = true;
+            for (int i = 0; i < 10; ++i) {
+                const int id = 614 + i;
+                const bool offered = !sel.offers_known || (sel.offers >> i) & 1u;
+                if (sel.offers_known && !offered) continue;
+                if (!sel.offers_known && id == 621 && !sel.ship_loaded) continue;
+                if (!first) ImGui::SameLine();
+                first = false;
+                // The game's own picture for the button (UIMgrData, UI_MainCastle),
+                // else its name.
+                SDL_Texture* t = nullptr;
+                if (sel.art[i] > 0) {
+                    SDL_Texture*& c = g_hud_art_icons[sel.art[i]];
+                    if (!c) {
+                        static unsigned int px[576];
+                        if (lb_teams_ui_art_rgba(sel.art[i], px)) {
+                            c = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, 24, 24);
+                            if (c) {
+                                SDL_UpdateTexture(c, nullptr, px, 24 * 4);
+                                SDL_SetTextureBlendMode(c, SDL_BLENDMODE_BLEND);
+                                SDL_SetTextureScaleMode(c, SDL_ScaleModeNearest);
+                            }
+                        }
+                    }
+                    t = c;
+                }
+                ImGui::PushID(id);
+                bool hit;
+                if (t) {
+                    const float csz = 24.0f * (float)k;
+                    hit = ImGui::ImageButton("##c", (ImTextureID)(intptr_t)t, ImVec2(csz, csz));
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", kHudCmdName[i]);
+                } else {
+                    hit = ImGui::Button(kHudCmdName[i]);
+                }
+                ImGui::PopID();
+                if (hit) {
+                    if (id == 617) {
+                        if (hud_retire_confirmed()) lb_quick_request(20617);
+                    } else {
+                        lb_quick_request(id == 621 ? 20700 : 20000 + id);
+                    }
+                }
+            }
+            // co-op fork (2026-12-09): auto-repair on/off, wherever Repair (618) is offered.
+            if (!sel.offers_known || ((sel.offers >> 4) & 1u)) {
+                if (!first) ImGui::SameLine();
+                first = false;
+                if (ImGui::Button(g_set.auto_repair ? "Auto-repair: on" : "Auto-repair: off"))
+                    g_set.auto_repair = !g_set.auto_repair;
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Idle builders repair damaged buildings by themselves.");
+            }
+            // co-op fork (2026-12-09): chop the trees around the selection
+            // (20701, lb_coop_hud.inc), wherever Attack is offered.
+            if (!sel.offers_known || ((sel.offers >> 5) & 1u)) {
+                if (!first) ImGui::SameLine();
+                first = false;
+                const bool on = lb_chop_active() != 0;
+                if (ImGui::Button(on ? "Stop chopping" : "Chop trees")) lb_quick_request(20701);
+                if (ImGui::IsItemHovered()) {
+                    const char* key = g_set.quick_bind[15] ? SDL_GetScancodeName((SDL_Scancode)g_set.quick_bind[15]) : "";
+                    if (!key[0]) key = "no key";
+                    if (on) ImGui::SetTooltip("Stop chopping trees (%s)", key);
+                    else ImGui::SetTooltip("Chop trees (%s): the selected units chop the trees around them,\n"
+                                           "one after another, to find what is hidden under them.\n"
+                                           "Any other order stops a unit.", key);
+                }
+            }
+        }
+        ImGui::End();
+    }
+}
+
 // SG-0036: in a LEGO Gold Rush match, each army's bricks against the target,
 // top centre, while "Show every army's bricks in Gold Rush" is on.
 void draw_gold_panel() {
@@ -6867,6 +7997,67 @@ static bool top_own_event(const SDL_Event* e) {
     default:
         return false;
     }
+}
+
+// co-op fork (owner, 2026-12-09): CUTSCENES FULL-WINDOW. The game plays its
+// movies on the top screen; with the top screen hidden (Enhanced, no Top
+// Screen panel or window) the player saw only the bottom screen's playback
+// controls. While a movie plays (lb_movie_playing, lb_patches.cpp) the top
+// screen's picture fills the window, letterboxed on black, with a Skip button
+// (and Space) that taps the game's own skip control. Also with the small Top
+// Screen panel up (a thumbnail is no way to watch a film); not when the top
+// screen has a window of its own (SG-0072), which shows it at full size.
+extern "C" int lb_movie_playing(void);   // lb_patches.cpp
+extern "C" void lb_movie_skip(void);
+SDL_Texture* g_cut_tex = nullptr;
+int g_cut_w = 0, g_cut_h = 0;
+bool g_cut_on = false;   // as drawn this frame (draw_cutscene)
+bool cutscene_active() { return g_cut_on; }
+void draw_cutscene(SDL_Renderer* renderer) {
+    static bool was = false;
+    // A movie's own reads are interleaved with others (measured: one blink at
+    // a movie's start), so it stays up until 45 frames (0.75 s) without one.
+    static int quiet = 0;
+    const bool raw = g_set.enhanced && !(g_top_visible && top_own_wanted()) && g_top_pixels && g_top_w > 0 &&
+                     g_top_h > 0 && lb_movie_playing() != 0;
+    if (raw) quiet = 0;
+    else if (g_cut_on && ++quiet < 45) {}
+    else quiet = 45;
+    g_cut_on = raw || quiet < 45;
+    const bool on = g_cut_on;
+    if (on != was) {
+        std::fprintf(stderr, "[lb_movie] cutscene %s\n", on ? "showing full-window" : "over");
+        std::fflush(stderr);
+        was = on;
+    }
+    if (!on) return;
+    if (!g_cut_tex || g_cut_w != g_top_w || g_cut_h != g_top_h) {
+        if (g_cut_tex) SDL_DestroyTexture(g_cut_tex);
+        g_cut_tex = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, g_top_w, g_top_h);
+        g_cut_w = g_top_w;
+        g_cut_h = g_top_h;
+        if (!g_cut_tex) return;
+        SDL_SetTextureBlendMode(g_cut_tex, SDL_BLENDMODE_NONE);
+        SDL_SetTextureScaleMode(g_cut_tex, SDL_ScaleModeLinear);
+    }
+    SDL_UpdateTexture(g_cut_tex, nullptr, g_top_pixels, g_top_w * (int)sizeof(uint32_t));
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImDrawList* dl = ImGui::GetBackgroundDrawList();
+    const ImVec2 p0 = vp->Pos, p1(vp->Pos.x + vp->Size.x, vp->Pos.y + vp->Size.y);
+    dl->AddRectFilled(p0, p1, IM_COL32(0, 0, 0, 255));
+    const float s = std::min(vp->Size.x / (float)g_cut_w, vp->Size.y / (float)g_cut_h);
+    const float w = (float)g_cut_w * s, h = (float)g_cut_h * s;
+    const ImVec2 a(vp->Pos.x + (vp->Size.x - w) * 0.5f, vp->Pos.y + (vp->Size.y - h) * 0.5f);
+    dl->AddImage((ImTextureID)(intptr_t)g_cut_tex, a, ImVec2(a.x + w, a.y + h));
+    const float m = 16.0f * g_ui_scale;
+    ImGui::SetNextWindowPos(ImVec2(p1.x - m, p1.y - m), ImGuiCond_Always, ImVec2(1.0f, 1.0f));
+    ImGui::SetNextWindowBgAlpha(0.55f);
+    if (ImGui::Begin("##cutscene_skip", nullptr,
+                     ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                     ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav)) {
+        if (ImGui::Button("Skip (Space)")) lb_movie_skip();
+    }
+    ImGui::End();
 }
 
 void draw_top_screen(SDL_Renderer* renderer) {
@@ -7114,6 +8305,12 @@ void draw_top_screen(SDL_Renderer* renderer) {
     if (ImGui::Begin("Top Screen", &g_top_visible,
                      ImGuiWindowFlags_NoScrollbar)) {
         keep_on_screen();
+        {   // co-op fork: where the panel is, so the battle HUD keeps clear of it.
+            const ImVec2 wp = ImGui::GetWindowPos(), wsz = ImGui::GetWindowSize();
+            g_top_panel_rect[0] = wp.x; g_top_panel_rect[1] = wp.y;
+            g_top_panel_rect[2] = wp.x + wsz.x; g_top_panel_rect[3] = wp.y + wsz.y;
+            g_top_panel_frame = ImGui::GetFrameCount();
+        }
         // KEEP IT ON SCREEN WHEN THE WINDOW SHRINKS.
         //
         // The placement above is FirstUseEver, so it is chosen once and ImGui
@@ -9320,7 +10517,7 @@ void tab_balance_presets() {
     draw_balance_pack();
     ImGui::Separator();
     ImGui::Text("Your values: %d", lb_balance_custom_size());
-    help("Your changes, applied on top of the pack. They apply at once,\n"
+    help_tip("Your changes, applied on top of the pack. They apply at once,\n"
          "even mid-battle (not online).");
     ImGui::SameLine();
     ImGui::BeginDisabled(lb_balance_custom_size() == 0 ||
@@ -9569,8 +10766,27 @@ void upd_startup_tick() {
     if (g_set.update_check && !(e && e[0] == '0')) upd_start(true);
 }
 
+#include "lb_coop_version.h"
 void tab_general() {
     if (!tab_begin("General")) return;
+    // co-op fork (the menu rework): this fork's own version and updater; the
+    // original port's GitHub updater and Discord status cannot reach their
+    // services here (lb_private_enforce), so they are not shown.
+    if (lb_private_mode()) {
+        guide("This copy of the game, its updates, and how the menu looks.");
+        ImGui::Text("LEGO Battles co-op %s (build %d)", LB_COOP_VERSION, LB_COOP_BUILD);
+        ImGui::TextDisabled("Program built %s", lb_port_version());
+        ImGui::Spacing();
+        ImGui::Checkbox("Check for updates at startup", &g_set.coop_update_check);
+        help("When the game starts it asks our lobby server for a newer version and offers it on the\n"
+             "title screen. Updating keeps your saves and settings; the previous version stays as\n"
+             "LegoBattles.old.exe.");
+        ImGui::SeparatorText("This menu");
+        ImGui::Checkbox("Show descriptions", &g_set.show_descriptions);
+        help_tip("Shows a short explanation under each setting. Hover over a setting for the full text.");
+        tab_end();
+        return;
+    }
     guide("Version, updates and Discord status.");
     ImGui::Text("Version: %s", lb_port_version());
     ImGui::Spacing();
@@ -9976,7 +11192,7 @@ void tab_scores() {
     guide("Top online players, with one table per balance preset, with or without unit "
           "bans. Matches with cheats on don't count.");
     ImGui::Checkbox("Keep me out of the score tables", &g_set.scores_opt_out);
-    help("Stops your future matches being counted. Past results stay.");
+    help_tip("Stops your future matches being counted. Past results stay.");
     ImGui::SameLine();
     if (ImGui::Button("Remove me from the scores table")) ImGui::OpenPopup("Remove my results");
     ImGui::SetItemTooltip("Deletes your results from the master server(s). Results from\n"
@@ -10725,7 +11941,7 @@ void tab_content_packs() {
         }
     }
     ImGui::Checkbox("Balance values", &pg.inc_balance);
-    help("Your Balance Presets pack and every value you changed, the same file\n"
+    help_tip("Your Balance Presets pack and every value you changed, the same file\n"
          "Balance > Presets' Export my balance writes.");
     ImGui::SameLine();
     ImGui::TextDisabled("(%d value(s), %s)", lb_balance_custom_size(), lb_balance_name(g_set.balance_patch));
@@ -10743,7 +11959,7 @@ void tab_content_packs() {
         ImGui::Unindent();
     }
     if (ImGui::Button("Refresh lists")) pack_list(pg);
-    help("Reads mods/units and mods/maps again.");
+    help_tip("Reads mods/units and mods/maps again.");
     ImGui::SameLine();
     if (ImGui::Button("Export pack...") && lb_pick_pack_file(pg.path, (int)sizeof pg.path, 1))
         pg.bad = !pack_export(pg.path, pg, &pg.msg);
@@ -10772,7 +11988,7 @@ void tab_content_packs() {
         const char* blocked = lb_balance_custom_blocked();
         if (!pg.in.units.empty()) {
             ImGui::Checkbox("Install its custom units", &pg.do_units);
-            help("Each goes to mods/units (a new folder name when one is taken; nothing is\n"
+            help_tip("Each goes to mods/units (a new folder name when one is taken; nothing is\n"
                  "overwritten) and is ticked in your custom units.");
             ImGui::SameLine();
             ImGui::TextDisabled("(%d)", (int)pg.in.units.size());
@@ -10782,7 +11998,7 @@ void tab_content_packs() {
         }
         if (!pg.in.maps.empty()) {
             ImGui::Checkbox("Install its maps", &pg.do_maps);
-            help("Each goes to mods/maps/Packs. A folder that is taken is never overwritten.");
+            help_tip("Each goes to mods/maps/Packs. A folder that is taken is never overwritten.");
             ImGui::SameLine();
             ImGui::TextDisabled("(%d)", (int)pg.in.maps.size());
             for (const LbPackMap& m : pg.in.maps) ImGui::TextDisabled("    %s", m.leaf.c_str());
@@ -10874,7 +12090,7 @@ void tab_patches() {
 
     ImGui::SeparatorText("Export");
     ImGui::RadioButton("For this port", &g_xd.mode, 0);
-    help("The cartridge the game is running now, exactly: every enabled mod map and custom\n"
+    help_tip("The cartridge the game is running now, exactly: every enabled mod map and custom\n"
          "unit. Players of this port import it below. The added maps and units need this\n"
          "port's code: on a DS or another emulator the game does not list them.");
     ImGui::SameLine();
@@ -10942,7 +12158,7 @@ void tab_patches() {
                     if (ImGui::Selectable(g_xd.slot_names[(size_t)i].c_str(), i == s)) s = i;
                 ImGui::EndCombo();
             }
-            help("The stock Free Play map this one replaces in the patched ROM, or Leave out.");
+            help_tip("The stock Free Play map this one replaces in the patched ROM, or Leave out.");
             ImGui::SameLine();
             ImGui::Text("%s  (%d players)", lb_mods_name(k), lb_mods_players(k));
             if (s >= 1 && s <= 30) {
@@ -11030,17 +12246,23 @@ void tab_patches() {
 }
 
 const std::vector<MenuHeader>& menu_headers() {
-    static const std::vector<MenuHeader> k = {
-        {"Settings", {{"General", "General", tab_general},
-                      {"Display", "Display", tab_display},
-                      {"Controls", "Input", tab_input},
-                      {"Music", "Music", tab_music},
-                      {"Saves", "Saves", tab_saves}}},
-        {"Enhancements", {{"Gameplay", "Enhancements", tab_enhancements},
-                          {"Renames", "Renames", tab_renames}}},
-        // SG-0040: its own category, not one of Enhancements' pages.
-        {"Team Builder", {{"Team Builder", "Team Builder", tab_team_builder}}},
-        {"Balance", {{"Units", "Balance Units", tab_balance_units},
+    // co-op fork (2026-12-09, the menu rework): five categories. The everyday
+    // ones first; everything for modding and testing under Advanced, whose
+    // sidebar has headings (an entry with no page: "", nullptr).
+    static const std::vector<MenuHeader> k = [] {
+    std::vector<MenuHeader> v = {
+        {"Game", {{"General", "General", tab_general},
+                  {"Display", "Display", tab_display},
+                  {"Music", "Music", tab_music},
+                  {"Saves", "Saves", tab_saves}}},
+        {"Controls", {{"Keys and mouse", "Input", tab_input}}},
+        {"Online", {{"Playing online", "Multiplayer", tab_multiplayer},
+                    {"Scores", "Scores", tab_scores}}},
+        {"Gameplay", {{"Rules and AI", "Enhancements", tab_enhancements},
+                      {"Team Builder", "Team Builder", tab_team_builder},
+                      {"Renames", "Renames", tab_renames}}},
+        {"Advanced", {{"Balance", "", nullptr},
+                     {"Units", "Balance Units", tab_balance_units},
                      {"Heroes", "Balance Heroes", tab_balance_heroes},
                      {"Traits", "Balance Traits", tab_balance_traits},
                      {"Attacks", "Balance Attacks", tab_balance_attacks},
@@ -11052,18 +12274,30 @@ const std::vector<MenuHeader>& menu_headers() {
                      {"Presets", "Balance Presets", tab_balance_presets},
                      {"Custom units", "Custom units", tab_custom_units},
                      {"Community units", "Community units", tab_community_units},
-                     {"Content packs", "Content packs", tab_content_packs}}},   // docs/490
-        {"Cheats", {{"Cheats", "Cheats", tab_cheats},
-                    {"Action Replay", "Action Replay", tab_action_replay}}},
-        {"Network", {{"Multiplayer", "Multiplayer", tab_multiplayer},
-                     {"Scores", "Scores", tab_scores}}},
-        {"Maps", {{"Map archive", "Maps", tab_map_archive},
-                  {"Community levels", "Community levels", tab_community_levels},
-                  {"Level Editor", "Level Editor", tab_level_editor},
-                  {"Patches", "Patches", tab_patches}}},   // docs/474
-        {"Tools", {{"Recordings", "Demo", tab_demo},
-                   {"Windows", "Windows", section_windows}}},
+                     {"Content packs", "Content packs", tab_content_packs},   // docs/490
+                     {"Maps", "", nullptr},
+                     {"Map archive", "Maps", tab_map_archive},
+                     {"Community levels", "Community levels", tab_community_levels},
+                     {"Level Editor", "Level Editor", tab_level_editor},
+                     {"Patches", "Patches", tab_patches},   // docs/474
+                     {"Cheats", "", nullptr},
+                     {"Cheats", "Cheats", tab_cheats},
+                     {"Action Replay", "Action Replay", tab_action_replay},
+                     {"Tools", "", nullptr},
+                     {"Recordings", "Demo", tab_demo},
+                     {"Windows", "Windows", section_windows}}},
     };
+    // co-op fork (owner's log, 2026-12-09): Scores reads the public servers'
+    // score tables; our lobby server keeps none, so the page is not offered.
+    if (lb_private_mode())
+        for (MenuHeader& h : v) {
+            auto& s = h.sections;
+            for (size_t i = 0; i < s.size();)
+                if (s[i].draw == tab_scores) s.erase(s.begin() + (long)i);
+                else ++i;
+        }
+    return v;
+    }();
     return k;
 }
 
@@ -11100,7 +12334,35 @@ void draw_menu_search(const std::vector<MenuHeader>& hs) {
         }
     }
     int shown = 0, found = 0;
+    // co-op fork: a result is only offered when its page exists here, and not
+    // for the controls the private fork does not show (Game > General's
+    // GitHub updater and Discord, Online's public servers).
+    auto shown_here = [&](const MenuIndexEntry& e) {
+        bool page = false;
+        for (const MenuHeader& h : hs)
+            if (std::strcmp(h.label, e.header) == 0)
+                for (const MenuSection& s : h.sections)
+                    if (s.draw && std::strcmp(s.label, e.section) == 0) page = true;
+        if (!page) return false;
+        if (!lb_private_mode()) return true;
+        static const char* const kGeneral[] = {"Install updates automatically", "Discord status",
+                                               "Show my hero in Discord status", "Discord invites to my lobby",
+                                               "Open download page", "Install update", "Restart now",
+                                               "Check for updates"};
+        static const char* const kOnline[] = {"Master server", "Ping servers", "Address", "Port",
+                                              "Use HTTPS with the master server", "Share Match Telemetry",
+                                              "Team-Colour Portraits in the Match Picture",
+                                              "Fetch a host's mod map I don't have"};
+        if (std::strcmp(e.section, "General") == 0)
+            for (const char* l : kGeneral)
+                if (std::strcmp(e.label, l) == 0) return false;
+        if (std::strcmp(e.section, "Playing online") == 0)
+            for (const char* l : kOnline)
+                if (std::strcmp(e.label, l) == 0) return false;
+        return true;
+    };
     for (const MenuIndexEntry& e : kMenuIndex) {
+        if (!shown_here(e)) continue;
         const std::string hay = lower_ascii(std::string(e.label) + " " + e.help + " " + e.section + " " + e.header);
         bool all = !words.empty();
         for (const std::string& w : words) all = all && hay.find(w) != std::string::npos;
@@ -11116,7 +12378,8 @@ void draw_menu_search(const std::vector<MenuHeader>& hs) {
             for (int h = 0; h < (int)hs.size(); ++h) {
                 if (std::strcmp(hs[(size_t)h].label, e.header) != 0) continue;
                 for (int s = 0; s < (int)hs[(size_t)h].sections.size(); ++s)
-                    if (std::strcmp(hs[(size_t)h].sections[(size_t)s].label, e.section) == 0) {
+                    if (hs[(size_t)h].sections[(size_t)s].draw &&
+                        std::strcmp(hs[(size_t)h].sections[(size_t)s].label, e.section) == 0) {
                         g_menu_header = h;
                         g_menu_section[h] = s;
                     }
@@ -11182,7 +12445,7 @@ void menu_apply_env_tab() {
     const auto& hs = menu_headers();
     for (int h = 0; h < (int)hs.size(); ++h)
         for (int s = 0; s < (int)hs[h].sections.size(); ++s)
-            if (std::strcmp(hs[h].sections[s].id, want) == 0) {
+            if (hs[h].sections[s].draw && std::strcmp(hs[h].sections[s].id, want) == 0) {
                 g_menu_header = h;
                 g_menu_section[h] = s;
             }
@@ -11195,11 +12458,12 @@ void draw_panels() {
     const MenuHeader& head = hs[(size_t)g_menu_header];
     int& sec = g_menu_section[g_menu_header];
     if (sec < 0 || sec >= (int)head.sections.size()) sec = 0;
+    while (sec + 1 < (int)head.sections.size() && !head.sections[(size_t)sec].draw) ++sec;   // past a heading
 
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(vp->WorkPos);
     ImGui::SetNextWindowSize(vp->WorkSize);
-    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0, 0, 0, 0.85f));
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.02f, 0.03f, 0.08f, 1.0f));   // co-op fork: readable
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
     const ImGuiWindowFlags full = ImGuiWindowFlags_NoDecoration |
                                   ImGuiWindowFlags_NoMove |
@@ -11297,8 +12561,14 @@ void draw_panels() {
     ImGui::BeginChild("lb_menu_side", ImVec2(sideW, bodyH));
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
                         g_skin_live ? ImGui::GetStyle().FramePadding : ImVec2(10.0f, 6.0f));   // docs/493
-    for (int s = 0; s < (int)head.sections.size(); ++s)
+    for (int s = 0; s < (int)head.sections.size(); ++s) {
+        if (!head.sections[s].draw) {   // a heading (co-op fork)
+            if (s) ImGui::Spacing();
+            ImGui::TextDisabled("%s", head.sections[s].label);
+            continue;
+        }
         if (menu_entry(head.sections[s].label, s == sec, -1.0f)) sec = s;
+    }
     ImGui::PopStyleVar();
     ImGui::EndChild();
     ImGui::SetWindowFontScale(1.0f);
@@ -11492,6 +12762,69 @@ extern "C" void lb_overlay_draw(SDL_Window* window, SDL_Renderer* renderer) {
     }
     if (!window || !renderer) return;
     g_main_window = window;   // SG-0072
+    {   // co-op fork (2026-12-08): REAL-TIME HITCHES. The game's own timing
+        // ([lb_passes]) is in guest time, so a stall of the whole PC (a big
+        // disk copy, another program) leaves no trace there. Here the time
+        // between two presented frames is measured on the clock: one over
+        // 250 ms is logged at once, and every 30 s a line counts those over
+        // 50 / 100 / 250 ms with the worst, when there were any.
+        static Uint64 last = 0, window_start = 0;
+        static unsigned over50 = 0, over100 = 0, over250 = 0;
+        static double worst = 0.0;
+        const Uint64 now = SDL_GetPerformanceCounter();
+        const double f = (double)SDL_GetPerformanceFrequency();
+        // Only in a battle (menus and loading have long frames of their own,
+        // seen at the title screen 10-20 s after start) and only while the
+        // window has the focus: Windows holds back a background window's
+        // drawing for seconds (test copies behind other windows logged 4-8 s
+        // "frames" while their game ran on, in sync), which is not lag either.
+        int hx = 0, hy = 0;
+        if (lb_boot_skip_wanted() || !lb_field_camera(&hx, &hy) ||
+            !(SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS))
+            last = 0;
+        if (last) {
+            const double ms = (double)(now - last) * 1000.0 / f;
+            if (ms > 50.0) ++over50;
+            if (ms > 100.0) ++over100;
+            if (ms > 250.0) {
+                ++over250;
+                std::fprintf(stderr, "[lb_hitch] a frame took %.0f ms\n", ms);
+            }
+            worst = std::max(worst, ms);
+        } else {
+            window_start = now;
+        }
+        last = now;
+        if ((double)(now - window_start) / f >= 30.0) {
+            if (over50)
+                std::fprintf(stderr, "[lb_hitch] last 30 s: %u frames over 50 ms, %u over 100 ms, %u over 250 ms; worst %.0f ms\n",
+                             over50, over100, over250, worst);
+            over50 = over100 = over250 = 0;
+            worst = 0.0;
+            window_start = now;
+        }
+    }
+    {   // co-op fork: the window mode, applied when it changes (LB_WINDOW_MODE=0|1|2 for tests)
+        static int applied = -1;
+        static const int env = [] { const char* v = std::getenv("LB_WINDOW_MODE"); return v ? std::atoi(v) : -1; }();
+        static bool env_used = false;
+        if (env >= 0 && env <= 2 && !env_used) { g_set.window_mode = env; env_used = true; }
+        const int want = std::max(0, std::min(2, g_set.window_mode));
+        if (want != applied) {
+            if (want == 2) {
+                SDL_DisplayMode dm;
+                const int disp = std::max(0, SDL_GetWindowDisplayIndex(window));
+                if (SDL_GetDesktopDisplayMode(disp, &dm) == 0) SDL_SetWindowDisplayMode(window, &dm);
+            }
+            const Uint32 flags = want == 1 ? SDL_WINDOW_FULLSCREEN_DESKTOP : want == 2 ? SDL_WINDOW_FULLSCREEN : 0u;
+            if (SDL_SetWindowFullscreen(window, flags) == 0) {
+                std::fprintf(stderr, "[lb_window] %s\n", want == 1 ? "borderless full screen" : want == 2 ? "full screen" : "windowed");
+            } else {
+                std::fprintf(stderr, "[lb_window] could not switch: %s\n", SDL_GetError());
+            }
+            applied = want;
+        }
+    }
     g_maps_ren = renderer;   // docs/431
     // SG-0130: the fixed window size. Applied when it is turned on or its size
     // changes (not every frame, so a maximise or full screen is not fought);
@@ -11533,6 +12866,7 @@ extern "C" void lb_overlay_draw(SDL_Window* window, SDL_Renderer* renderer) {
     lb_map_dump_tick();
     lb_sfx_tick();   // docs/427: decode the chosen notification sound
     lb_matchpic_tick();   // docs/428: LB_MATCHPIC_TEST only
+    lb_private_enforce();   // co-op fork: BEFORE the update and Discord ticks (Sol, batch 15)
     upd_startup_tick();   // docs/430: the quiet update check
     lb_discord_tick();    // docs/430: Discord Rich Presence
 
@@ -11611,7 +12945,7 @@ extern "C" void lb_overlay_draw(SDL_Window* window, SDL_Renderer* renderer) {
                 {SDL_SCANCODE_RIGHT, 1u << 4}, {SDL_SCANCODE_LEFT, 1u << 5},
                 {SDL_SCANCODE_UP, 1u << 6}, {SDL_SCANCODE_DOWN, 1u << 7},
                 {SDL_SCANCODE_E, 1u << 8},  {SDL_SCANCODE_Q, 1u << 9},
-                {SDL_SCANCODE_C, 1u << 10}, {SDL_SCANCODE_V, 1u << 11},
+                {SDL_SCANCODE_G, 1u << 10}, {SDL_SCANCODE_V, 1u << 11},
                 {SDL_SCANCODE_W, 1u << 6},  {SDL_SCANCODE_A, 1u << 5},
                 {SDL_SCANCODE_S, 1u << 7},  {SDL_SCANCODE_D, 1u << 4},
             };
@@ -11656,6 +12990,7 @@ extern "C" void lb_overlay_draw(SDL_Window* window, SDL_Renderer* renderer) {
     // Multiplayer tab's second known server), every frame, panel open or not.
     // LB_EXTRA_SERVER=host:port stands in for it (a test aid: two local
     // servers instead of the public ones).
+    lb_private_enforce();   // co-op fork: no public servers, every frame
     static const char* extra_env = std::getenv("LB_EXTRA_SERVER");
     if (extra_env && std::strchr(extra_env, ':')) {
         char h[128];
@@ -11736,10 +13071,16 @@ extern "C" void lb_overlay_draw(SDL_Window* window, SDL_Renderer* renderer) {
     draw_wide_field(renderer);
     draw_army_scroll();   // docs/450
     draw_top_screen(renderer);
+    draw_cutscene(renderer);   // co-op fork
     draw_battlefield(renderer);
     draw_notice();   // docs/413
     draw_gold_panel();   // SG-0036
+    draw_coop_update();        // co-op fork: the auto-updater
+    draw_coop_hud(renderer);   // co-op fork: the battle HUD
+    draw_coop_hud_panels(renderer);   // co-op fork: minimap and commands on the main window
     draw_lobby_server_label();   // SG-0029
+    draw_lobby_fourth();         // co-op fork: four players
+    draw_lobby_teams();          // co-op fork: 2v2
     draw_tas_label();            // SG-0027
     // SG-0016: while Skip the intro screens fast-forwards the boot logos (they
     // ignore input and run on the game's own timers, so the boot is only run
@@ -11904,7 +13245,21 @@ extern "C" void lb_quick_request(int action);   /* src/lb_patches.cpp */
 
 namespace {
 enum QuickAction { kQuickNone = -1, kQuickDeselect = 0, kQuickBlue = 1,
-                   kQuickSecond = 2, kQuickItem = 10, kQuickItem2 = 30 };
+                   kQuickSecond = 2, kQuickItem = 10, kQuickItem2 = 30,
+                   // co-op fork: blue commands by widget id (lb_patches.cpp kQuickCmd):
+                   // 619 Attack, 617 Retire, 621 Unload All (Sol batch 41 Q2-Q4).
+                   kQuickCmdAttack = 100, kQuickCmdRetire = 101, kQuickCmdUnload = 102,
+                   kQuickCmdChop = 103 };   // co-op fork: 20701, lb_coop_hud.inc
+}  // namespace
+// co-op fork: a short line under the HUD's top middle for `ms`.
+extern "C" void lb_hud_hint(const char* text, Uint32 ms);
+namespace {
+extern "C" uint32_t lb_selection_sig(void);   /* lb_patches.cpp */
+int quick_cmd_request(int a) {
+    // Unload: 20700, which sails a ship to the nearest shore first when no ground is in reach.
+    return a == kQuickCmdAttack ? 20619 : a == kQuickCmdRetire ? 20617 : a == kQuickCmdUnload ? 20700
+         : a == kQuickCmdChop ? 20701 : a;
+}
 
 // 1..9 for the item keys (SG-0049: as bound; the keypad's digits always),
 // else 0.
@@ -11937,6 +13292,14 @@ bool quick_event(const SDL_Event* event, const ImGuiIO& io) {
         action = kQuickBlue;     // SG-0049
     } else if (key && g_set.quick_bind[11] && sc == g_set.quick_bind[11]) {
         action = kQuickSecond;   // SG-0049
+    } else if (key && g_set.quick_bind[12] && sc == g_set.quick_bind[12]) {
+        action = kQuickCmdAttack;   // co-op fork
+    } else if (key && g_set.quick_bind[13] && sc == g_set.quick_bind[13]) {
+        action = kQuickCmdRetire;
+    } else if (key && g_set.quick_bind[14] && sc == g_set.quick_bind[14]) {
+        action = kQuickCmdUnload;
+    } else if (key && g_set.quick_bind[15] && sc == g_set.quick_bind[15]) {
+        action = kQuickCmdChop;   // co-op fork, 2026-12-09
     } else if (event->type == SDL_KEYDOWN && event->key.repeat == 0 &&
                quick_digit(event->key.keysym.scancode) &&
                !io.WantCaptureKeyboard &&
@@ -11949,21 +13312,46 @@ bool quick_event(const SDL_Event* event, const ImGuiIO& io) {
         // SG-0074: as bound (by default right-click deselects, Mouse 5 opens
         // the blue menu, Mouse 4 the second one).
         const int b = event->button.button;
-        for (int i = 0; i < 12 && action == kQuickNone; ++i)
+        for (int i = 0; i < 16 && action == kQuickNone; ++i)
             if (b != SDL_BUTTON_LEFT && g_set.quick_mouse[i] == b)
-                action = i < 9 ? kQuickItem + 1 + i : i == 9 ? kQuickDeselect : i == 10 ? kQuickBlue : kQuickSecond;
+                action = i < 9 ? kQuickItem + 1 + i : i == 9 ? kQuickDeselect : i == 10 ? kQuickBlue
+                       : i == 11 ? kQuickSecond : kQuickCmdAttack + (i - 12);
         if (action != kQuickNone && event->type == SDL_MOUSEBUTTONUP)
             return true;   // the release of a shortcut button: nothing more
     }
     if (action == kQuickNone) return false;
-    if (quick_in_battle()) lb_quick_request(action);
+    if (action == kQuickCmdRetire) {
+        // Deleting units: only on a second press within 0.8 s, for the same
+        // selection as the first (Sol batch 42 Q1).
+        if (!quick_in_battle() || !hud_retire_confirmed()) return true;
+    }
+    if (quick_in_battle()) lb_quick_request(quick_cmd_request(action));
     return true;
 }
 }  // namespace
 
 extern "C" bool lb_overlay_event(const SDL_Event* event) {
     if (!g_ready || !event) return false;
+    // co-op fork: Space skips a cutscene shown full-window (draw_cutscene).
+    if (event->type == SDL_KEYDOWN && event->key.repeat == 0 &&
+        event->key.keysym.scancode == SDL_SCANCODE_SPACE && cutscene_active()) {
+        lb_movie_skip();
+        return true;
+    }
     if (top_own_event(event)) return true;   // SG-0072: the Top Screen window
+    // co-op fork: Alt+Enter / F11 switch between windowed and full screen (before
+    // the game sees Enter, which is the DS Start button).
+    if (event->type == SDL_KEYDOWN && event->key.repeat == 0 &&
+        (event->key.keysym.scancode == SDL_SCANCODE_F11 ||
+         ((event->key.keysym.scancode == SDL_SCANCODE_RETURN || event->key.keysym.scancode == SDL_SCANCODE_KP_ENTER) &&
+          (event->key.keysym.mod & KMOD_ALT)))) {
+        g_set.window_mode = g_set.window_mode ? 0 : (g_set.window_mode_full == 2 ? 2 : 1);
+        return true;
+    }
+    if (event->type == SDL_KEYUP && (event->key.keysym.scancode == SDL_SCANCODE_RETURN ||
+                                     event->key.keysym.scancode == SDL_SCANCODE_KP_ENTER) &&
+        (event->key.keysym.mod & KMOD_ALT))
+        return true;   // its release too
 
     // docs/415: the text event of the key that opened the chat comes after its
     // key event; it is not part of the message.
@@ -11977,11 +13365,11 @@ extern "C" bool lb_overlay_event(const SDL_Event* event) {
 
     // SG-0074: a shortcut's mouse rebind takes the next middle, right, Mouse 4
     // or Mouse 5 press; a left click elsewhere cancels it, Esc too, Delete clears.
-    if (g_rebinding_quick_mouse >= 0 && g_rebinding_quick_mouse < 12) {
+    if (g_rebinding_quick_mouse >= 0 && g_rebinding_quick_mouse < 16) {
         if (event->type == SDL_MOUSEBUTTONDOWN && event->button.button != SDL_BUTTON_LEFT) {
             const int b = event->button.button;
             if (b >= SDL_BUTTON_MIDDLE && b <= SDL_BUTTON_X2) {
-                for (int i = 0; i < 12; ++i)
+                for (int i = 0; i < 16; ++i)
                     if (i != g_rebinding_quick_mouse && g_set.quick_mouse[i] == b)
                         g_set.quick_mouse[i] = 0;   // one button, one shortcut
                 g_set.quick_mouse[g_rebinding_quick_mouse] = b;
@@ -12023,11 +13411,11 @@ extern "C" bool lb_overlay_event(const SDL_Event* event) {
             return true;
         }
         // SG-0049: a shortcut's rebind. Esc cancels; Delete leaves it unbound.
-        if (g_rebinding_quick >= 0 && g_rebinding_quick < 12) {
+        if (g_rebinding_quick >= 0 && g_rebinding_quick < 16) {
             if (k != SDLK_ESCAPE) {
                 const int sc = (int)event->key.keysym.scancode;
                 const int v = sc == SDL_SCANCODE_DELETE ? 0 : sc;
-                for (int i = 0; i < 12; ++i)
+                for (int i = 0; i < 16; ++i)
                     if (i != g_rebinding_quick && v && g_set.quick_bind[i] == v)
                         g_set.quick_bind[i] = 0;   // one key, one shortcut
                 g_set.quick_bind[g_rebinding_quick] = v;
@@ -12663,6 +14051,10 @@ extern "C" int lb_setting_swear_filter(void) {
     return forced >= 0 ? forced : (g_set.swear_filter ? 1 : 0);
 }
 extern "C" int lb_setting_chat_toasts(void) { return g_set.chat_toasts ? 1 : 0; }
+extern "C" int lb_setting_auto_repair(void) {
+    static const bool test = std::getenv("LB_TEST_AUTO_REPAIR") != nullptr;   // test aid: on
+    return (g_set.auto_repair || test) ? 1 : 0;
+}
 extern "C" int lb_setting_fetch_maps(void) { return g_set.fetch_maps ? 1 : 0; }   // docs/420
 extern "C" int lb_setting_fast_link(void) { return g_set.fast_link ? 1 : 0; }     // docs/423
 extern "C" int lb_setting_match_picture(void) { return g_set.match_picture ? 1 : 0; }   // docs/428
@@ -12751,6 +14143,276 @@ extern "C" int lb_setting_master_https(void) {
     return forced >= 0 ? forced : (g_set.master_https ? 1 : 0);
 }
 extern "C" const char* lb_overlay_player_name(void) { return mp_player_name(); }
+
+// co-op fork (2026-12-08): "Send my match logs". Called at an online match's
+// end line (lb_patches.cpp): with the setting on, a thread reads this session's
+// log file (at most its last 4 MB) and POSTs it with the player's name, the
+// role and the map to our lobby server's /match_log (key-protected, kept 30
+// days). LB_TEST_MATCHLOG_FILE names the log for a harness whose stderr is a
+// file it opened itself.
+extern "C" const char* lb_session_log_path(void);   /* lb_filedlg.cpp */
+
+// ---- co-op fork: THE AUTO-UPDATER (2026-12-08) ----------------------------
+//
+// At startup (Check for updates at startup, on by default; never with our lobby
+// server off) a thread asks our lobby server for /update/manifest
+// (LB_UPDATE_CHANNEL=test: the test channel): {build, version, size, crc32,
+// parts, prefix, notes}, written by scripts/publish_update.sh. A build above
+// this one's LB_COOP_BUILD is offered in a window at the title screen (never
+// in a battle). "Update now" fetches the parts (/update/part/<prefix><i>,
+// key-protected, HTTPS), inflates them as one zlib stream into
+// LegoBattles.new.exe beside this exe, checks its size and CRC-32, and then
+// lb_update_install_and_restart (lb_filedlg.cpp) swaps the exes (the old one
+// kept as LegoBattles.old.exe), starts the new one and this one quits.
+// LB_TEST_UPDATE_AUTO=1 presses "Update now" by itself (tests).
+#include "lb_coop_version.h"
+extern "C" const char* lb_exe_dir(void);                        /* lb_filedlg.cpp */
+extern "C" int lb_update_install_and_restart(const char* p);    /* lb_filedlg.cpp */
+bool lb_https_download(const std::string& host, const std::string& path, std::string* data,
+                       size_t max, std::string* error);         /* lb_https.cpp */
+namespace {
+struct CoopUpdate {
+    std::atomic<int> state{0};   // 0 idle, 1 checking, 2 nothing/dismissed, 3 offered, 4 downloading, 5 done, 6 failed
+    std::mutex mu;
+    int build = 0, parts = 0;
+    unsigned long long size = 0;
+    unsigned long crc = 0;
+    std::string version, prefix, suffix, notes, error;
+    std::atomic<int> done_parts{0};
+} g_cu;
+std::string cu_field(const std::string& j, const char* key) {
+    const std::string k = std::string("\"") + key + "\"";
+    size_t at = j.find(k);
+    if (at == std::string::npos) return {};
+    at = j.find(':', at + k.size());
+    if (at == std::string::npos) return {};
+    ++at;
+    while (at < j.size() && (j[at] == ' ' || j[at] == '\t')) ++at;
+    if (at < j.size() && j[at] == '"') {
+        std::string out;
+        for (size_t i = at + 1; i < j.size() && j[i] != '"'; ++i) {
+            if (j[i] == '\\' && i + 1 < j.size()) {
+                ++i;
+                out += j[i] == 'n' ? '\n' : j[i];
+            } else {
+                out += j[i];
+            }
+        }
+        return out;
+    }
+    size_t end = at;
+    while (end < j.size() && j[end] != ',' && j[end] != '}' && j[end] != ' ') ++end;
+    return j.substr(at, end - at);
+}
+void cu_check() {
+    const char* ch = std::getenv("LB_UPDATE_CHANNEL");
+    const std::string path = std::string("/update/manifest") + (ch && std::strcmp(ch, "test") == 0 ? "?channel=test" : "");
+    std::string data, err;
+    const bool ok = lb_https_download(own_lobby_host(), path, &data, 64 * 1024, &err);
+    std::lock_guard<std::mutex> lk(g_cu.mu);
+    if (!ok) {
+        std::fprintf(stderr, "[lb_update] no update information (%s)\n", err.c_str());
+        g_cu.state = 2;
+        return;
+    }
+    g_cu.build = std::atoi(cu_field(data, "build").c_str());
+    g_cu.version = cu_field(data, "version");
+    g_cu.size = std::strtoull(cu_field(data, "size").c_str(), nullptr, 10);
+    g_cu.crc = std::strtoul(cu_field(data, "crc32").c_str(), nullptr, 10);
+    g_cu.parts = std::atoi(cu_field(data, "parts").c_str());
+    g_cu.prefix = cu_field(data, "prefix");
+    g_cu.suffix = cu_field(data, "suffix");
+    if (g_cu.suffix != "-test") g_cu.suffix.clear();
+    g_cu.notes = cu_field(data, "notes");
+    const bool newer = g_cu.build > LB_COOP_BUILD && g_cu.parts > 0 && g_cu.parts < 100 && g_cu.size > 0;
+    std::fprintf(stderr, "[lb_update] this build %s (%d); newest published %s (%d): %s\n", LB_COOP_VERSION,
+                 LB_COOP_BUILD, g_cu.version.c_str(), g_cu.build, newer ? "offering it" : "up to date");
+    std::fflush(stderr);
+    g_cu.state = newer ? 3 : 2;
+}
+void cu_download() {
+    std::string prefix, suffix, dir = lb_exe_dir();
+    int parts = 0;
+    unsigned long long want = 0;
+    unsigned long crc_want = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_cu.mu);
+        prefix = g_cu.prefix;
+        suffix = g_cu.suffix;
+        parts = g_cu.parts;
+        want = g_cu.size;
+        crc_want = g_cu.crc;
+    }
+    auto fail = [&](const std::string& why) {
+        std::lock_guard<std::mutex> lk(g_cu.mu);
+        g_cu.error = why;
+        g_cu.state = 6;
+        std::fprintf(stderr, "[lb_update] failed: %s\n", why.c_str());
+        std::fflush(stderr);
+    };
+    const std::string out_path = dir + "LegoBattles.new.exe";
+    FILE* out = std::fopen(out_path.c_str(), "wb");
+    if (!out) return fail("cannot write " + out_path);
+    z_stream z{};
+    if (inflateInit(&z) != Z_OK) { std::fclose(out); return fail("zlib"); }
+    std::vector<unsigned char> buf(1 << 20);
+    unsigned long crc = crc32(0L, Z_NULL, 0);
+    unsigned long long total = 0;
+    int zr = Z_OK;
+    for (int i = 0; i < parts && zr != Z_STREAM_END; ++i) {
+        std::string data, err;
+        if (!lb_https_download(own_lobby_host(), "/update/part/" + prefix + std::to_string(i) + suffix, &data, 32u << 20, &err)) {
+            inflateEnd(&z);
+            std::fclose(out);
+            std::remove(out_path.c_str());
+            return fail("download of part " + std::to_string(i + 1) + " failed (" + err + ")");
+        }
+        z.next_in = (Bytef*)data.data();
+        z.avail_in = (uInt)data.size();
+        while (z.avail_in > 0 && zr != Z_STREAM_END) {
+            z.next_out = buf.data();
+            z.avail_out = (uInt)buf.size();
+            zr = inflate(&z, Z_NO_FLUSH);
+            if (zr != Z_OK && zr != Z_STREAM_END) break;
+            const size_t n = buf.size() - z.avail_out;
+            if (n) {
+                crc = crc32(crc, buf.data(), (uInt)n);
+                total += n;
+                if (std::fwrite(buf.data(), 1, n, out) != n) zr = Z_ERRNO;
+            }
+        }
+        if (zr != Z_OK && zr != Z_STREAM_END) break;
+        g_cu.done_parts = i + 1;
+    }
+    inflateEnd(&z);
+    std::fclose(out);
+    if (zr != Z_STREAM_END || total != want || crc != crc_want) {
+        std::remove(out_path.c_str());
+        return fail("the download did not check out (" + std::to_string(total) + " bytes)");
+    }
+    std::fprintf(stderr, "[lb_update] downloaded and checked: %llu bytes, CRC-32 %08lX\n", total, crc);
+    std::fflush(stderr);
+    g_cu.state = 5;
+}
+}  // namespace
+
+// Once a frame (lb_overlay_draw): the check at startup, the offer at the
+// title screen, the download's progress, the install.
+extern "C" void draw_coop_update() {
+    static bool started = false;
+    if (!started) {
+        started = true;
+        if (g_set.coop_update_check && lb_own_lobby_on() && !lb_demo_playing()) {
+            g_cu.state = 1;
+            std::thread(cu_check).detach();
+        }
+    }
+    const int st = g_cu.state.load();
+    if (st < 3) return;
+    int cx = 0, cy = 0;
+    if (st == 3 && lb_field_camera(&cx, &cy)) return;   // never in a battle
+    static const bool autotest = std::getenv("LB_TEST_UPDATE_AUTO") != nullptr;
+    if (st == 5) {
+        static bool installed = false;
+        if (!installed) {
+            installed = true;
+            const std::string p = std::string(lb_exe_dir()) + "LegoBattles.new.exe";
+            lb_settings_save();
+            if (lb_update_install_and_restart(p.c_str())) {
+                std::fprintf(stderr, "[lb_update] installed; starting the new version and quitting\n");
+                std::fflush(stderr);
+                SDL_Event q{};
+                q.type = SDL_QUIT;
+                SDL_PushEvent(&q);
+            } else {
+                std::lock_guard<std::mutex> lk(g_cu.mu);
+                g_cu.error = "could not replace the game's exe";
+                g_cu.state = 6;
+            }
+        }
+    }
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x * 0.5f, vp->WorkPos.y + vp->WorkSize.y * 0.5f),
+                            ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(420.0f * g_ui_scale, 0.0f), ImGuiCond_Always);
+    if (ImGui::Begin("Update", nullptr, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings |
+                                            ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove)) {
+        std::lock_guard<std::mutex> lk(g_cu.mu);
+        if (st == 3) {
+            ImGui::Text("Version %s is ready (you have %s).", g_cu.version.c_str(), LB_COOP_VERSION);
+            if (!g_cu.notes.empty()) {
+                ImGui::Separator();
+                ImGui::TextWrapped("%s", g_cu.notes.c_str());
+            }
+            ImGui::Separator();
+            ImGui::TextDisabled("Your saves and settings stay as they are.");
+            if (ImGui::Button("Update now") || autotest) {
+                g_cu.state = 4;
+                g_cu.done_parts = 0;
+                std::fprintf(stderr, "[lb_update] downloading %s\n", g_cu.version.c_str());
+                std::thread(cu_download).detach();
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Later")) g_cu.state = 2;
+        } else if (st == 4) {
+            ImGui::Text("Downloading %s ...", g_cu.version.c_str());
+            ImGui::ProgressBar(g_cu.parts ? (float)g_cu.done_parts.load() / (float)g_cu.parts : 0.0f,
+                               ImVec2(-1.0f, 0.0f));
+        } else if (st == 5) {
+            ImGui::Text("Starting %s ...", g_cu.version.c_str());
+        } else if (st == 6) {
+            ImGui::TextWrapped("The update did not work: %s. The game is unchanged.", g_cu.error.c_str());
+            if (ImGui::Button("OK")) g_cu.state = 2;
+        }
+    }
+    ImGui::End();
+}
+extern "C" void lb_matchlog_send(int hosting, const char* map) {
+    if (!g_set.send_match_logs || !lb_own_lobby_on()) return;
+    const char* test = std::getenv("LB_TEST_MATCHLOG_FILE");
+    const std::string path = test ? test : lb_session_log_path();
+    if (path.empty()) {
+        std::fprintf(stderr, "[lb_matchlog] no session log file to send\n");
+        return;
+    }
+    std::fflush(stderr);
+    const std::string player = mp_player_name() ? mp_player_name() : "";
+    const std::string where = map ? map : "";
+    std::thread([path, player, where, hosting]() {
+        std::string text;
+        if (FILE* f = std::fopen(path.c_str(), "rb")) {
+            std::fseek(f, 0, SEEK_END);
+            const long size = std::ftell(f);
+            const long cap = 4L * 1024 * 1024 - 1024;
+            std::fseek(f, size > cap ? size - cap : 0, SEEK_SET);
+            text.resize((size_t)std::min(size, cap));
+            text.resize(std::fread(&text[0], 1, text.size(), f));
+            std::fclose(f);
+        }
+        if (text.empty()) return;
+        auto esc = [](const std::string& in) {
+            std::string out;
+            out.reserve(in.size() + in.size() / 16);
+            for (unsigned char c : in) {
+                if (c == '"' || c == '\\') { out += '\\'; out += (char)c; }
+                else if (c == '\n') out += "\\n";
+                else if (c == '\r') out += "\\r";
+                else if (c == '\t') out += "\\t";
+                else if (c < 0x20 || c >= 0x7F) out += '?';
+                else out += (char)c;
+            }
+            return out;
+        };
+        const std::string body = std::string("{\"player\":\"") + esc(player) + "\",\"role\":\"" +
+                                 (hosting ? "host" : "guest") + "\",\"map\":\"" + esc(where) +
+                                 "\",\"build\":\"coop-v9\",\"log\":\"" + esc(text) + "\"}";
+        char reply[512];
+        const int n = lb_net_http_post(own_lobby_host(), 80, "/match_log", body.c_str(), reply, (int)sizeof reply);
+        std::fprintf(stderr, "[lb_matchlog] %s (%u bytes): %s\n", n >= 0 ? "sent" : "not sent",
+                     (unsigned)text.size(), reply);
+        std::fflush(stderr);
+    }).detach();
+}
 
 extern "C" int lb_setting_smooth_models(void) {   // docs/411; LB_SMOOTH_MODELS
     static int forced = -2;
@@ -12970,7 +14632,10 @@ extern "C" int lb_rules2_local_flags(void) {
            (lb_setting_unique_heroes() ? LB_RULE2_UNIQUE_HEROES : 0) |
            (lb_setting_smart_move() ? LB_RULE2_SMART_MOVE : 0) |
            (lb_setting_thunder_fix() ? LB_RULE2_THUNDER_FIX : 0) |
-           (lb_setting_fast_path() ? LB_RULE2_FAST_PATH : 0);
+           (lb_setting_fast_path() ? LB_RULE2_FAST_PATH : 0) |
+           // co-op fork (2026-12-08): with Faster CPU on, its governor keeps a
+           // pass inside its first frame (see lb_governor_pass).
+           (lb_setting_faster_cpu() ? LB_RULE2_STEADY_GOV : 0);
 }
 
 // docs/469: Prevent Phantom Ties, this machine's choice (LB_PHANTOM_GUARD=0|1
@@ -13931,6 +15596,13 @@ extern "C" int lb_setting_same_builders(void) {
 
 extern "C" void lb_overlay_shutdown(void) {
     if (!g_ready) return;
+    if (g_hud_bar) { SDL_DestroyTexture(g_hud_bar); g_hud_bar = nullptr; }   // co-op fork: the HUD's bar
+    if (g_hud_map) { SDL_DestroyTexture(g_hud_map); g_hud_map = nullptr; }   // and its minimap
+    for (auto& kv : g_hud_build_icons) if (kv.second) SDL_DestroyTexture(kv.second);
+    g_hud_build_icons.clear();
+    for (auto& kv : g_hud_art_icons) if (kv.second) SDL_DestroyTexture(kv.second);
+    g_hud_art_icons.clear();
+    g_hud_bar_seen = false;
     lb_settings_save();
     // ALL THREE OF THE OVERLAY'S OWN TEXTURES, not two.
     //
